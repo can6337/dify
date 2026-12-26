@@ -36,13 +36,19 @@ or add a frontend compatibility type to hide a contract mismatch.
 
 | Decision              | Owner and behavior                                                                                                                                                                                                   |
 | --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| List identity         | Generated input includes plugin ID, page `1`, and page size `100`; pagination behavior is unchanged.                                                                                                                 |
+| List identity         | Generated infinite query scoped to the plugin ID. Pages start at 1 and contain up to 100 endpoints.                                                                                                                  |
 | Freshness and retries | Inherit the existing QueryClient defaults, including five-minute freshness. No endpoint-specific override is needed.                                                                                                 |
 | Rendering             | The list queries when its endpoint surface is mounted. The card reads `enabled` from query data; pending changes disable the switch.                                                                                 |
 | Shared invalidation   | All five settled writes invalidate the endpoint list family and installed plugin list/category queries containing endpoint counts.                                                                                   |
 | Invalidation scope    | Update/delete/enable/disable only identify an endpoint, so their shared policy cannot safely infer its plugin. All endpoint list inputs are marked stale. Installed plugin IDs and unrelated tools remain untouched. |
 | Failure               | Rejected mutations refresh server state, retain editable form state, and do not close the form or retry the write.                                                                                                   |
 | Local callbacks       | The surface owns toast, confirmation, and closing behavior; shared cache work stays in `query-policies.ts` `onSettled`.                                                                                              |
+
+The list API returns only the endpoints on the requested page. A full page offers
+**View more**. A short or empty page ends the list. If the last page is exactly
+full, one more request confirms the end. The list keeps loaded cards when a
+later request fails and retries that page on demand. Overlapping pages show
+each endpoint ID once.
 
 Pending submit and confirmation actions use the Button loading contract and block
 repeat submissions, including implicit form submission.

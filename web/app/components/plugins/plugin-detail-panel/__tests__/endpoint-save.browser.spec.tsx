@@ -3,7 +3,7 @@ import { userEvent } from 'vite-plus/test/browser'
 import { render } from 'vitest-browser-react'
 import { createConsoleQueryWrapper } from '@/test/console/query-data'
 import { createDeferred } from '@/test/deferred'
-import { installFakeApi } from '@/test/fake-api'
+import { apiError, hold, installFakeApi } from '@/test/fake-api'
 import EndpointList from '../endpoint-list'
 import { createPluginDetail } from './endpoint-fixture'
 
@@ -113,3 +113,78 @@ it.each(['create', 'edit'] as const)(
     await expect.element(dialog).toBeVisible()
   },
 )
+
+it('retries a later page without losing earlier endpoints and refreshes the list after a change', async () => {
+  const firstPage = Array.from({ length: 100 }, (_, index) => ({
+    ...endpoint,
+    id: `ep-${index + 1}`,
+    hook_id: `hook-${index + 1}`,
+    name: `Endpoint ${index + 1}`,
+  }))
+  const lastEndpoint = {
+    ...endpoint,
+    id: 'ep-101',
+    hook_id: 'hook-101',
+    name: 'Endpoint 101',
+    enabled: false,
+  }
+  const secondPage = [...firstPage.slice(-1), lastEndpoint]
+  const fake = installFakeApi({
+    console: {
+      workspaces: {
+        current: {
+          endpoints: {
+            list: {
+              plugin: {
+                get: ({ query }) => ({ endpoints: query.page === 1 ? firstPage : secondPage }),
+              },
+            },
+            enable: {
+              post: () => {
+                lastEndpoint.enabled = true
+                return { success: true }
+              },
+            },
+          },
+        },
+      },
+    },
+  })
+  onTestFinished(fake)
+  const { queryClient, wrapper: Wrapper } = createConsoleQueryWrapper()
+  onTestFinished(() => queryClient.clear())
+  const screen = await render(
+    <Wrapper>
+      <EndpointList detail={detail} />
+    </Wrapper>,
+  )
+  const api = fake.console.workspaces.current.endpoints
+  const list = api.list.plugin.get
+  const first = screen.getByText('Endpoint 1', { exact: true })
+  const more = screen.getByRole('button', { name: 'common.operation.viewMore' })
+  await expect.element(first).toBeVisible()
+  await expect.element(more).toBeVisible()
+  expect(list).toHaveBeenCalledTimes(1)
+
+  const next = hold(list)
+  await more.click()
+  await next.arrived
+  expect(list).toHaveBeenLastCalledWith({
+    query: { plugin_id: detail.plugin_id, page: 2, page_size: 100 },
+  })
+  await expect.element(more).toHaveAttribute('aria-disabled', 'true')
+  next.reject(apiError({ status: 503, message: 'Unavailable' }))
+  const retry = screen.getByRole('button', { name: 'common.operation.retry' })
+  await expect.element(retry).toBeVisible()
+  await expect.element(first).toBeVisible()
+  await retry.click()
+
+  const last = screen.getByRole('switch', { name: 'Endpoint 101' })
+  await expect.element(last).toHaveAttribute('aria-checked', 'false')
+  expect(screen.getByText('Endpoint 100', { exact: true }).all()).toHaveLength(1)
+  await expect.element(more).not.toBeInTheDocument()
+  await last.click()
+  await expect.element(last).toHaveAttribute('aria-checked', 'true')
+  expect(api.enable.post).toHaveBeenCalledExactlyOnceWith({ body: { endpoint_id: 'ep-101' } })
+  await expect.element(first).toBeVisible()
+})
