@@ -23,6 +23,7 @@ from docx.oxml.ns import qn
 from docx.table import Table
 from docx.text.paragraph import Paragraph
 from httpx import Response
+from PIL import Image
 
 import core.rag.extractor.word_extractor as we
 from core.rag.extractor.word_extractor import WordExtractor
@@ -524,6 +525,50 @@ def test_extract_images_accepts_content_type_with_parameters(monkeypatch: pytest
 
     assert set(image_map.keys()) == {"rId1"}
     assert writer.calls == [ExtractedImage(content=b"ext-bytes", extension="png", mime_type="image/png")]
+
+
+def test_extract_nested_table_image_in_cell_order(tmp_path: Path) -> None:
+    """An embedded image in a merged inner cell keeps its position and one stored preview."""
+    doc = Document()
+    outer = doc.add_table(rows=1, cols=2)
+    cell = outer.cell(0, 0)
+    cell.text = "Before"
+    inner = cell.add_table(rows=3, cols=2)
+    merged = inner.cell(0, 0).merge(inner.cell(1, 1))
+    with io.BytesIO() as png, Image.new("RGB", (2, 2)) as image:
+        image.save(png, format="PNG")
+        merged.paragraphs[0].add_run().add_picture(png)
+    inner.cell(2, 0).text = "Figure"
+    inner.cell(2, 1).text = "1"
+    cell.paragraphs[-1].text = "After"
+    outer.cell(0, 1).text = "Other"
+    path = tmp_path / "nested-image.docx"
+    doc.save(str(path))
+    writer = _ImageWriter()
+
+    extracted = WordExtractor(str(path), image_writer=writer).extract()
+
+    assert len(writer.calls) == 1
+    assert extracted[0].page_content == (
+        "| Before ![image](http://files.local/files/image-1/file-preview) Figure 1 After | Other |\n| --- | --- |"
+    )
+
+
+def test_extract_nested_tables_in_text_only_mode(tmp_path: Path) -> None:
+    """Nested values stay in their parent cell, including equal values in different columns."""
+    doc = Document()
+    cell = doc.add_table(rows=1, cols=1).cell(0, 0)
+    inner = cell.add_table(rows=1, cols=2)
+    inner.cell(0, 0).text = "Totals"
+    values = inner.cell(0, 1).add_table(rows=1, cols=2)
+    values.cell(0, 0).text = "5"
+    values.cell(0, 1).text = "5"
+    path = tmp_path / "nested-values.docx"
+    doc.save(str(path))
+
+    extracted = WordExtractor(str(path)).extract()
+
+    assert extracted[0].page_content == "| Totals 5 5 |\n| --- |"
 
 
 def test_table_to_markdown_and_parse_helpers(monkeypatch: pytest.MonkeyPatch, local_docx: Path) -> None:

@@ -8,14 +8,16 @@ import mimetypes
 import os
 import re
 import tempfile
+from collections.abc import Mapping
 from contextlib import closing
 from typing import Protocol, override
 from urllib.parse import urlparse
 
 from docx import Document as DocxDocument
 from docx.opc.constants import RELATIONSHIP_TYPE as RT
+from docx.opc.part import Part
 from docx.oxml.ns import qn
-from docx.table import Table
+from docx.table import Table, _Cell
 from docx.text.paragraph import Paragraph
 from docx.text.run import Run
 from httpx import Response
@@ -205,14 +207,28 @@ class WordExtractor(BaseExtractor):
             col_index += cell_colspan
         return row_cells
 
-    def _parse_cell(self, cell, image_map):
-        cell_content = []
-        for paragraph in cell.paragraphs:
-            parsed_paragraph = self._parse_cell_paragraph(paragraph, image_map)
-            if parsed_paragraph:
-                cell_content.append(parsed_paragraph)
-        unique_content = list(dict.fromkeys(cell_content))
-        return " ".join(unique_content)
+    def _parse_cell(self, cell: _Cell, image_map: Mapping[str | Part, str]) -> str:
+        """Flatten a Word cell in document order using the document's existing image references.
+
+        Keep nested cells inline so they cannot introduce Markdown rows. Only repeated
+        paragraphs within the same cell are deduplicated. Parsing errors propagate
+        without changing the document or writing any more images.
+        """
+        parts: list[str] = []
+        seen_paragraphs: set[str] = set()
+        for block in cell.iter_inner_content():
+            if isinstance(block, Paragraph):
+                text = self._parse_cell_paragraph(block, image_map)
+                if text and text not in seen_paragraphs:
+                    seen_paragraphs.add(text)
+                    parts.append(text)
+            else:
+                # Merged grid positions refer to the same Word cell, even across rows.
+                cells = {child._tc: child for row in block.rows for child in row.cells}
+                for child in cells.values():
+                    if text := self._parse_cell(child, image_map):
+                        parts.append(text)
+        return " ".join(parts)
 
     def _parse_cell_paragraph(self, paragraph, image_map):
         paragraph_content: list[str] = []
