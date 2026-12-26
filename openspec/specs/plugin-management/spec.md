@@ -27,6 +27,12 @@ A workspace SHALL install plugins from the Marketplace, a GitHub release package
 - **WHEN** a member upgrades a Marketplace plugin to its currently installed unique identifier
 - **THEN** the request is rejected and the installed version remains unchanged
 
+#### Scenario: Marketplace restores a missing package after storage loss
+
+- **GIVEN** a Marketplace version still has a cached declaration but its package file is missing
+- **WHEN** a permitted member installs or upgrades to that version
+- **THEN** Dify downloads the requested package again and applies the workspace's signature and installation policies before starting the task
+
 ### Requirement: Restrict local plugin package installation to paid Cloud workspaces
 
 Cloud SHALL require a paid plan (`professional` or `team`) for local package and bundle uploads, local installs, GitHub release uploads, installs and upgrades, and remote debugging keys. Sandbox and unresolved entitlements SHALL fail before any side effects. Other deployments SHALL apply their policies without Billing. Workspace features SHALL expose this access via `plugin_local_package_install_enabled`, `plugin_github_install_enabled`, and `plugin_debug_enabled`.

@@ -1072,24 +1072,17 @@ class PluginService:
     def upgrade_plugin_with_marketplace(
         tenant_id: str, original_plugin_unique_identifier: str, new_plugin_unique_identifier: str
     ):
-        """
-        Upgrade plugin with marketplace
-        """
+        """Start an upgrade to a distinct Marketplace version after checking the package against workspace policy."""
         if not dify_config.MARKETPLACE_ENABLED:
             raise ValueError("marketplace is not enabled")
 
         if original_plugin_unique_identifier == new_plugin_unique_identifier:
             raise ValueError("you should not upgrade plugin with the same plugin")
 
-        # check if plugin pkg is already downloaded
         manager = PluginInstaller()
-
         permission = PluginService._get_plugin_installation_permission()
-
-        try:
-            manager.fetch_plugin_manifest(tenant_id, new_plugin_unique_identifier)
-        except Exception:
-            # plugin not downloaded yet, download and upload pkg
+        decode_response = manager.decode_cached_marketplace_package(tenant_id, new_plugin_unique_identifier)
+        if decode_response is None:
             pkg = PluginService._download_plugin_pkg(new_plugin_unique_identifier)
             response = manager.upload_pkg(
                 tenant_id,
@@ -1100,8 +1093,6 @@ class PluginService:
             # check if the plugin is available to install
             PluginService._check_plugin_installation_scope(response.verification)
         else:
-            # already downloaded, the cached pkg still has to satisfy the installation scope
-            decode_response = manager.decode_plugin_from_identifier(tenant_id, new_plugin_unique_identifier)
             PluginService._check_plugin_installation_scope(decode_response.verification)
             marketplace.record_install_plugin_event(new_plugin_unique_identifier)
 
@@ -1292,10 +1283,7 @@ class PluginService:
 
     @staticmethod
     def install_from_marketplace_pkg(tenant_id: str, plugin_unique_identifiers: Sequence[str]):
-        """
-        Install plugin from marketplace package files,
-        returns installation task id
-        """
+        """Start a Marketplace install only once every requested package satisfies workspace policy."""
         if not dify_config.MARKETPLACE_ENABLED:
             raise ValueError("marketplace is not enabled")
 
@@ -1306,12 +1294,9 @@ class PluginService:
         metas = []
         permission = PluginService._get_plugin_installation_permission()
 
-        # check if already downloaded
         for plugin_unique_identifier in plugin_unique_identifiers:
-            try:
-                manager.fetch_plugin_manifest(tenant_id, plugin_unique_identifier)
-            except Exception:
-                # plugin not downloaded yet, download and upload pkg
+            decode_response = manager.decode_cached_marketplace_package(tenant_id, plugin_unique_identifier)
+            if decode_response is None:
                 pkg = PluginService._download_plugin_pkg(plugin_unique_identifier)
                 response = manager.upload_pkg(
                     tenant_id,
@@ -1324,9 +1309,7 @@ class PluginService:
                 actual_plugin_unique_identifiers.append(response.unique_identifier)
                 metas.append({"plugin_unique_identifier": response.unique_identifier})
             else:
-                # already downloaded, the cached pkg still has to satisfy the installation scope
-                plugin_decode_response = manager.decode_plugin_from_identifier(tenant_id, plugin_unique_identifier)
-                PluginService._check_plugin_installation_scope(plugin_decode_response.verification)
+                PluginService._check_plugin_installation_scope(decode_response.verification)
                 actual_plugin_unique_identifiers.append(plugin_unique_identifier)
                 metas.append({"plugin_unique_identifier": plugin_unique_identifier})
 

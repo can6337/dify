@@ -1,14 +1,17 @@
 import datetime
+import json
 import uuid
 from collections.abc import Callable, Iterator
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, call, patch
 
+import httpx
 import pytest
 import zstandard
-from pydantic import TypeAdapter
+from pydantic import JsonValue, TypeAdapter
 from redis import RedisError
 from sqlalchemy.orm import Session, sessionmaker
+from werkzeug import Request
 
 from core.helper.model_provider_cache import ProviderCredentialsCacheType
 from core.plugin.entities.plugin import PluginCategory, PluginInstallationSource
@@ -18,12 +21,15 @@ from core.plugin.entities.plugin_daemon import (
     PluginModelProviderDeclaration,
     PluginModelProviderEntity,
 )
+from core.plugin.impl.exc import PluginDaemonBadRequestError
+from core.plugin.impl.plugin import PluginInstaller
 from core.provider_manager import ProviderConfigurationCacheSource, ProviderManager
 from enums import DeploymentEdition
 from graphon.model_runtime.entities.common_entities import I18nObject
 from graphon.model_runtime.entities.provider_entities import ConfigurateMethod, ProviderEntity
 from models.provider import Provider, ProviderCredential, ProviderType, TenantPreferredModelProvider
 from services.entities.feature_entities import PluginInstallationPermissionModel, PluginInstallationScope
+from services.errors.plugin import PluginInstallationForbiddenError
 from services.feature_service import ProviderCatalogBilling
 from tests.unit_tests.services.plugin.conftest import mock_features as mock_features  # noqa: PLC0414
 from tests.unit_tests.services.plugin.conftest import mock_installer as mock_installer  # noqa: PLC0414
@@ -1291,10 +1297,7 @@ class TestPluginModelProviderCacheInvalidation:
                 plugin_installation_scope=PluginInstallationScope.ALL,
             )
             installer = installer_cls.return_value
-            installer.fetch_plugin_manifest.return_value = MagicMock()
-            decode_response = MagicMock()
-            decode_response.verification = None
-            installer.decode_plugin_from_identifier.return_value = decode_response
+            installer.decode_cached_marketplace_package.return_value.verification = None
             installer.upgrade_plugin.return_value = "task-id"
 
             from core.plugin.plugin_service import PluginService
@@ -1398,10 +1401,7 @@ class TestPluginModelProviderCacheInvalidation:
                 plugin_installation_scope=PluginInstallationScope.ALL, restrict_to_marketplace_only=False
             )
             installer = installer_cls.return_value
-            installer.fetch_plugin_manifest.return_value = MagicMock()
-            decode_response = MagicMock()
-            decode_response.verification = None
-            installer.decode_plugin_from_identifier.return_value = decode_response
+            installer.decode_cached_marketplace_package.return_value.verification = None
             installer.install_from_identifiers.return_value = "task-id"
 
             from core.plugin.plugin_service import PluginService
@@ -1567,7 +1567,7 @@ class TestEnterpriseRetainsReplacedPluginVersion:
                 plugin_installation_scope=PluginInstallationScope.ALL,
             )
             installer = installer_cls.return_value
-            installer.decode_plugin_from_identifier.return_value.verification = None
+            installer.decode_cached_marketplace_package.return_value.verification = None
             installer.upgrade_plugin.side_effect = record_upgrade
 
             from core.plugin.plugin_service import PluginService
@@ -1600,3 +1600,97 @@ class TestEnterpriseRetainsReplacedPluginVersion:
     @pytest.mark.parametrize("source", ["marketplace", "github"])
     def test_community_upgrade_does_not_call_enterprise_plugin_manager(self, source: str) -> None:
         assert self._upgrade(source) == ["upgrade_plugin"]
+
+
+class TestMarketplacePackageRecovery:
+    identifier = "org/example:2.0.0@checksum"
+    decode_error = "plugin package not found, please upload it firstly"
+    category = "langgenius"
+
+    @pytest.fixture(autouse=True)
+    def _marketplace(self, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+        permission = PluginInstallationPermissionModel(
+            plugin_installation_scope=PluginInstallationScope.OFFICIAL_ONLY, restrict_to_marketplace_only=True
+        )
+        monkeypatch.setattr(f"{MODULE}.SystemFeatureService.get_plugin_installation_permission", lambda: permission)
+        self.downloads: list[str] = []
+        self.tasks: list[str] = []
+
+        def download(identifier: str) -> bytes:
+            self.downloads.append(identifier)
+            return b"marketplace package"
+
+        monkeypatch.setattr(f"{MODULE}.download_plugin_pkg", download)
+        with httpx.Client(transport=httpx.MockTransport(self._respond)) as client:
+            monkeypatch.setattr(f"{MODULE}.PluginInstaller", lambda: PluginInstaller(httpx_client=client))
+            yield
+
+    def _respond(self, request: httpx.Request) -> httpx.Response:
+        manifest: dict[str, JsonValue] = {
+            "version": "2.0.0",
+            "author": "org",
+            "name": "example",
+            "description": {"en_US": "Example"},
+            "icon": "icon.svg",
+            "label": {"en_US": "Example"},
+            "created_at": "2026-01-01T00:00:00Z",
+            "resource": {"memory": 512, "permission": None},
+            "plugins": {},
+            "meta": {},
+        }
+        action = request.url.path.removeprefix(f"/plugin/{TENANT_ID}/management/")
+        if action == "fetch/manifest":
+            return httpx.Response(200, json={"code": 0, "message": "", "data": manifest})
+        if action == "decode/from_identifier":
+            error = {"error_type": "PluginDaemonBadRequestError", "message": self.decode_error}
+            return httpx.Response(200, json={"code": -400, "message": json.dumps(error), "data": None})
+        if action == "install/upload/package":
+            form = Request.from_values(
+                method="POST", data=request.content, content_type=request.headers["Content-Type"]
+            )
+            assert form.files["dify_pkg"].read() == b"marketplace package"
+            assert form.form["verify_signature"] == "true"
+            data = {
+                "unique_identifier": self.identifier,
+                "manifest": manifest,
+                "verification": {"authorized_category": self.category},
+            }
+            return httpx.Response(200, json={"code": 0, "message": "", "data": data})
+        assert action in {"install/upgrade", "install/identifiers"}
+        self.tasks.append(action)
+        task = {"task_id": "recovered", "all_installed": False}
+        return httpx.Response(200, json={"code": 0, "message": "", "data": task})
+
+    # spec: plugin-management/marketplace-restores-a-missing-package-after-storage-loss
+    @pytest.mark.parametrize("upgrade", [False, True], ids=["install", "upgrade"])
+    def test_restores_a_missing_package_when_the_manifest_is_cached(self, upgrade: bool) -> None:
+        from core.plugin.plugin_service import PluginService
+
+        if upgrade:
+            result = PluginService.upgrade_plugin_with_marketplace(TENANT_ID, "org/example:1.0.0@old", self.identifier)
+        else:
+            result = PluginService.install_from_marketplace_pkg(TENANT_ID, [self.identifier])
+
+        assert result.task_id == "recovered"
+        assert self.downloads == [self.identifier]
+        assert self.tasks == ["install/upgrade" if upgrade else "install/identifiers"]
+
+    def test_other_decode_errors_do_not_trigger_a_download(self) -> None:
+        from core.plugin.plugin_service import PluginService
+
+        self.decode_error = "invalid plugin manifest"
+        with pytest.raises(PluginDaemonBadRequestError, match=self.decode_error):
+            PluginService.install_from_marketplace_pkg(TENANT_ID, [self.identifier])
+
+        assert self.downloads == []
+        assert self.tasks == []
+
+    def test_restored_package_must_still_satisfy_the_installation_scope(self) -> None:
+        from core.plugin.plugin_service import PluginService
+
+        self.category = "community"
+        with pytest.raises(PluginInstallationForbiddenError, match="official only"):
+            PluginService.upgrade_plugin_with_marketplace(TENANT_ID, "org/example:1.0.0@old", self.identifier)
+
+        assert self.downloads == [self.identifier]
+        assert self.tasks == []

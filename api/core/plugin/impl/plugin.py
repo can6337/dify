@@ -22,6 +22,7 @@ from core.plugin.entities.plugin_daemon import (
     PluginReadmeResponse,
 )
 from core.plugin.impl.base import BasePluginClient
+from core.plugin.impl.exc import PluginDaemonBadRequestError
 from models.provider_ids import GenericProviderID
 
 
@@ -239,6 +240,27 @@ class PluginInstaller(BasePluginClient):
             PluginDeclaration,
             params={"plugin_unique_identifier": plugin_unique_identifier},
         )
+
+    def decode_cached_marketplace_package(
+        self, tenant_id: str, plugin_unique_identifier: str
+    ) -> PluginDecodeResponse | None:
+        """Return a registered package for an install or upgrade, or None if it needs downloading.
+
+        A declaration can outlive its package file after storage loss. Preserve the existing
+        fallback on manifest lookup failures, but propagate other package decoding failures.
+        """
+        try:
+            self.fetch_plugin_manifest(tenant_id, plugin_unique_identifier)
+        except Exception:
+            return None
+
+        try:
+            return self.decode_plugin_from_identifier(tenant_id, plugin_unique_identifier)
+        except PluginDaemonBadRequestError as exc:
+            # The daemon uses the same error type for missing files and invalid packages.
+            if exc.description != "plugin package not found, please upload it firstly":
+                raise
+            return None
 
     def decode_plugin_from_identifier(self, tenant_id: str, plugin_unique_identifier: str) -> PluginDecodeResponse:
         """
