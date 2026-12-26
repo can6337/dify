@@ -403,10 +403,7 @@ const consumeFrames = async (
       fail({ conversationId: undefined, messageId: '', errorMessage: String(error) })
       shouldContinue = false
     }
-    if (!shouldContinue) {
-      // Stop reading; the request stays open until the caller aborts it, as before.
-      return
-    }
+    if (!shouldContinue) return retireStream()
   }
   if (!isRequestCurrent()) return
   await onCompleted?.()

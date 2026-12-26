@@ -433,6 +433,34 @@ describe('streamGeneratorEvents', () => {
 })
 
 describe('generated client streams', () => {
+  it.each([
+    { chunk: frame({ event: 'error', message: 'Quota exceeded' }), reason: 'Quota exceeded' },
+    { chunk: 'data: null\n\n', reason: 'Invalid response data' },
+  ])('closes the response after reporting "$reason" once', async ({ chunk, reason }) => {
+    const cancel = vi.fn()
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encode(chunk))
+      },
+      cancel,
+    })
+    const response = new Response(body, { headers: { 'Content-Type': 'text/event-stream' } })
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response))
+    const handlers = {
+      onData: vi.fn(),
+      onMessageReplace: vi.fn(),
+      onError: vi.fn(),
+      onCompleted: vi.fn(),
+    }
+
+    await sendCompletionMessage('app-1', { inputs: {} }, handlers)
+
+    await vi.waitFor(() => expect(cancel).toHaveBeenCalledOnce())
+    expect((await getFetchedRequest()).signal.aborted).toBe(true)
+    expect(handlers.onError).toHaveBeenCalledOnce()
+    expect(handlers.onCompleted).toHaveBeenCalledExactlyOnceWith(true, reason)
+  })
+
   it('sends the completion request through the console contract and parses SSE frames', async () => {
     const message = frame({
       event: 'message',
