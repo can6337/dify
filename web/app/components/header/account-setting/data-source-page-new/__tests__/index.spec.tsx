@@ -371,6 +371,7 @@ it('identifies the installed version and opens that plugin documentation from th
   await user.click(
     await screen.findByRole('menuitem', { name: 'plugin.detailPanel.operation.viewReadme' }),
   )
+  await vi.dynamicImportSettled()
   expect(await screen.findByRole('heading', { name: 'Datasource setup guide' })).toBeInTheDocument()
   expect(api.readme).toHaveBeenCalledWith({
     query: {
