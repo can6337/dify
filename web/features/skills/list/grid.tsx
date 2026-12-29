@@ -8,8 +8,8 @@ import {
 import { Button } from '@langgenius/dify-ui/button'
 import { useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { ResourceCardGrid } from '@/app/components/base/resource-card'
 import { getAdjacentResourceCardEntries } from '@/app/components/base/resource-card/adjacent-entries'
+import { WindowedCardGrid } from '@/app/components/base/resource-card/windowed-grid'
 import { DeleteSkillDialogContent } from '../delete-dialog'
 import { SkillCard } from './card'
 import { SkillPlaceholderState } from './empty-state'
@@ -127,7 +127,7 @@ export function SkillGrid({ state }: SkillGridProps) {
           {readyContent.refresh.status === 'error' && (
             <SkillGridRetryStatus state={readyContent.refresh} />
           )}
-          <ResourceCardGrid>
+          <WindowedCardGrid>
             {readyContent.skills.map((skill) => (
               <SkillCard
                 key={skill.id}
@@ -144,7 +144,7 @@ export function SkillGrid({ state }: SkillGridProps) {
                 onOpenTagManagement={readyContent.cardActions.onOpenTagManagement}
               />
             ))}
-          </ResourceCardGrid>
+          </WindowedCardGrid>
           <SkillGridPagination state={readyContent.pagination} />
         </>
       )}

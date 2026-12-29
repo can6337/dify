@@ -3,7 +3,7 @@ import { cn } from '@langgenius/dify-ui/cn'
 import { Skeleton, SkeletonText } from '@langgenius/dify-ui/skeleton'
 import { useRender } from '@langgenius/dify-ui/use-render'
 import { createContext, use, useId, useLayoutEffect, useMemo, useState } from 'react'
-import { RESOURCE_CARD_GRID_CLASS_NAME } from './grid'
+import { RESOURCE_CARD_GRID_CLASS_NAME, ResourceCardPositionContext } from './grid'
 
 export function ResourceCardGrid({ className, ...props }: ComponentProps<'ul'>) {
   return (
@@ -102,6 +102,7 @@ export function ResourceCard({
   className,
   ...props
 }: ResourceCardProps) {
+  const position = use(ResourceCardPositionContext)
   const titleId = useId()
   const [statusId, setStatusId] = useState<string>()
   const [descriptionId, setDescriptionId] = useState<string>()
@@ -114,6 +115,7 @@ export function ResourceCard({
     <ResourceCardContext value={context}>
       <li
         aria-labelledby={titleId}
+        {...position}
         data-dimmed={dimmed || undefined}
         className={cn(
           "group/resource-card relative isolate col-span-1 flex min-w-0 flex-col overflow-hidden rounded-xl bg-components-card-bg transition-shadow duration-200 ease-in-out after:pointer-events-none after:absolute after:inset-0 after:z-1 after:rounded-xl after:content-[''] has-[>[data-resource-card-entry]:focus-visible]:after:outline-2 has-[>[data-resource-card-entry]:focus-visible]:after:-outline-offset-2 has-[>[data-resource-card-entry]:focus-visible]:after:outline-state-accent-solid has-[>[data-resource-card-entry]:focus-visible]:after:outline-solid motion-reduce:transition-none",

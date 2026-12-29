@@ -11,9 +11,10 @@ import { Spinner } from '@langgenius/dify-ui/spinner'
 import { useMutation } from '@tanstack/react-query'
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { ResourceCardGrid, ResourceCardSkeleton } from '@/app/components/base/resource-card'
+import { ResourceCardSkeleton } from '@/app/components/base/resource-card'
 import { getAdjacentResourceCardEntries } from '@/app/components/base/resource-card/adjacent-entries'
 import { RESOURCE_CARD_GRID_CLASS_NAME } from '@/app/components/base/resource-card/grid'
+import { WindowedCardGrid } from '@/app/components/base/resource-card/windowed-grid'
 import { consoleQuery } from '@/service/console'
 import { DeleteDatasetConfirmation } from '../delete-dataset-confirmation'
 import DatasetCard from './dataset-card'
@@ -111,7 +112,7 @@ const Datasets = ({
         </div>
       ) : (
         datasets.length > 0 && (
-          <ResourceCardGrid aria-label={t(($) => $.knowledge, { ns: 'dataset' })}>
+          <WindowedCardGrid aria-label={t(($) => $.knowledge, { ns: 'dataset' })}>
             {datasets.map((dataset, index) => (
               <DatasetCard
                 key={dataset.id}
@@ -136,7 +137,7 @@ const Datasets = ({
                 stepByStepTourCardTarget={index === 0 ? stepByStepTourCardTarget : undefined}
               />
             ))}
-          </ResourceCardGrid>
+          </WindowedCardGrid>
         )
       )}
       {!showDatasetSkeleton && !hasAnyDataset && emptyElement}

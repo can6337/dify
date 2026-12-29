@@ -20,6 +20,7 @@ import Empty from '@/app/components/apps/empty'
 import { StudioListLink, StudioListNavigation } from '@/app/components/apps/list-navigation'
 import { useStudioListHref } from '@/app/components/apps/list-navigation-state'
 import { StudioListHeader } from '@/app/components/apps/studio-list-header'
+import { WindowedCardGrid } from '@/app/components/base/resource-card/windowed-grid'
 import { SearchInput } from '@/app/components/base/search-input'
 import { canAccessSnippets } from '@/app/components/snippets/utils/permission'
 import { workspacePermissionKeysAtom } from '@/context/permission-state'
@@ -214,7 +215,12 @@ const SnippetList = () => {
         <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
           {listStatus}
         </div>
-        <div
+        <WindowedCardGrid
+          as="div"
+          trailing={
+            isFetchingNextPage &&
+            Array.from({ length: 3 }, (_, index) => <SnippetCardSkeleton key={index} />)
+          }
           aria-busy={isListBusy}
           className={cn(
             'relative grid grow grid-cols-1 content-start gap-4 px-4 pt-2 sm:grid-cols-[repeat(auto-fill,minmax(296px,1fr))] sm:px-8',
@@ -243,9 +249,7 @@ const SnippetList = () => {
           ) : (
             <Empty message={t(($) => $['tabs.noSnippetsFound'], { ns: 'workflow' })} />
           )}
-          {isFetchingNextPage &&
-            Array.from({ length: 3 }, (_, index) => <SnippetCardSkeleton key={index} />)}
-        </div>
+        </WindowedCardGrid>
         <div ref={anchorRef} className="h-0">
           {' '}
         </div>
