@@ -22,6 +22,12 @@ Editors SHALL be able to add, change and disable segments of a classic document.
 - **WHEN** one is disabled and its index update completes
 - **THEN** only the remaining enabled segment can contribute a hit
 
+#### Scenario: Re-enable an edited parent without regenerating children
+
+- **GIVEN** a disabled parent has manually edited child chunks
+- **WHEN** an editor re-enables the parent and updates its content or keywords without requesting new children
+- **THEN** Dify saves the edits and queues the existing children for indexing with their original identities and text
+
 #### Scenario: Change a child chunk
 
 - **GIVEN** a hierarchical document has two parent segments and the member can edit children

@@ -1031,6 +1031,7 @@ class VectorProbe:
     active_transactions: set[Connection]
     child_publication_depth: int = 0
     fail: bool = False
+    fail_dispatch: bool = False
     writes: int = 0
     deleted_ids: list[str] = field(default_factory=list)
     tasks: list[tuple[str, tuple[object, ...]]] = field(default_factory=list)
@@ -1136,6 +1137,8 @@ def indexing_probe(
 
     def dispatch(kind: str, *args: object) -> None:
         assert not active
+        if probe.fail_dispatch:
+            raise RuntimeError("broker unavailable")
         probe.tasks.append((kind, args))
 
     gateway = indexing_module.SegmentIndexingGateway(
@@ -1244,6 +1247,57 @@ def test_reenable_patch_with_edits_keeps_synchronous_index_update(
     assert probe.tasks == []
     assert probe.deleted_ids == ["index-1"]
     assert probe.writes == 1
+
+
+# spec: classic-knowledge-retrieval/re-enable-an-edited-parent-without-regenerating-children
+def test_reenable_edited_parent_reindexes_existing_children(
+    indexing_probe: IndexingProbe,
+    sqlite_session_factory: sessionmaker[Session],
+) -> None:
+    app, repository, probe = indexing_probe
+    with sqlite_session_factory.begin() as session:
+        session.get_one(Document, "document-1").doc_form = IndexStructureType.PARENT_CHILD_INDEX
+        segment = _segment("segment-1", "workspace-1", "dataset-1", "document-1")
+        segment.index_node_id = "parent-node"
+        session.add(segment)
+
+    context = RequestContext("request", None, "editor", "workspace-1")
+    target = {"dataset_id": "dataset-1", "document_id": "document-1", "segment_id": "segment-1"}
+    ref = DatasetRef("workspace-1", "dataset-1").document("document-1").segment("segment-1")
+    app.create_child_chunk(context, **target, content="Manually edited child")
+    children = repository.get_children(ref)
+    assert children
+
+    def update(**values: object) -> SegmentDetail:
+        return app.update_segment(context, **target, values=values)
+
+    update(enabled=False)
+    probe.tasks.clear()
+    result = update(enabled=True, content="Revised parent")
+    assert result.data.content == "Revised parent"
+    assert result.data.enabled is True
+    assert result.data.disabled_at is None
+    assert result.data.disabled_by is None
+    assert probe.tasks == [("enable", (["segment-1"], "dataset-1", "document-1"))]
+    assert repository.get_children(ref) == children
+
+    update(enabled=False)
+    probe.tasks.clear()
+    probe.fail_dispatch = True
+    with pytest.raises(RuntimeError, match="broker unavailable"):
+        update(enabled=True, keywords=["rates"])
+    with sqlite_session_factory() as session:
+        restored = session.get_one(DocumentSegment, "segment-1")
+        assert restored.enabled is False
+        assert restored.disabled_by == "editor"
+        assert restored.status == SegmentStatus.COMPLETED
+
+    probe.fail_dispatch = False
+    retried = update(enabled=True, keywords=["rates"])
+    assert retried.data.enabled is True
+    assert retried.data.keywords == ("rates",)
+    assert probe.tasks == [("enable", (["segment-1"], "dataset-1", "document-1"))]
+    assert repository.get_children(ref) == children
 
 
 @pytest.mark.parametrize("enabled", [True, False])

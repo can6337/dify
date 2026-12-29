@@ -1008,6 +1008,11 @@ class SegmentMutationService:
         segment_id: str,
         args: SegmentUpdateArgs,
     ) -> None:
+        """Apply edits under the document and segment locks.
+
+        When re-enabling a parent with retained children, save edits while it
+        is disabled so a failed index dispatch leaves the parent retryable.
+        """
         self._require_attachment_ids(scope.dataset.workspace_id, args.attachment_ids)
         segment_ref = scope.document.ref.segment(segment_id)
         previous = self._store.get_segment_update_state(segment_ref)
@@ -1017,7 +1022,8 @@ class SegmentMutationService:
             raise ValueError("Segment is indexing, please try again later")
         if args.enabled is False and args.model_fields_set != {"enabled"}:
             raise ValueError("Enabled cannot be updated together with segment content")
-        if args.enabled is True and not previous.enabled and args.model_fields_set == {"enabled"}:
+        reenable = args.enabled is True and not previous.enabled
+        if reenable and args.model_fields_set == {"enabled"}:
             # Disabled segments have no vectors to update. Reuse the console's load-based enable task.
             self._change_status_locked(
                 scope.document.ref,
@@ -1040,6 +1046,8 @@ class SegmentMutationService:
         content = args.content if args.content is not None else previous.content
         content_changed = content != previous.content
         is_qa = scope.document.doc_form == "qa_model"
+        is_parent = scope.document.doc_form == "hierarchical_model"
+        reload_children = reenable and is_parent and not args.regenerate_child_chunks
         answer_provided = "answer" in args.model_fields_set
         answer = args.answer if answer_provided else previous.answer
         answer_changed = is_qa and answer_provided and answer != previous.answer
@@ -1050,7 +1058,7 @@ class SegmentMutationService:
             "content": content,
             "word_count": len(content) + (len(answer or "") if is_qa else 0),
         }
-        if args.enabled is True:
+        if args.enabled is True and not reload_children:
             changes.update(enabled=True, disabled_at=None, disabled_by=None)
         if is_qa and answer_provided:
             changes["answer"] = answer
@@ -1073,7 +1081,7 @@ class SegmentMutationService:
         except SegmentDocumentMutationBusyError as error:
             raise SegmentDocumentIndexingError(str(error)) from error
         try:
-            if scope.document.doc_form == "hierarchical_model":
+            if is_parent:
                 if args.regenerate_child_chunks:
                     self._index.update(segment_ref, keywords=args.keywords, regenerate_children=True)
             elif text_changed or args.enabled is True or keyword_changed:
@@ -1087,6 +1095,14 @@ class SegmentMutationService:
                 self._index.update_attachments(segment_ref, args.attachment_ids)
         except Exception as error:
             self._mark_error(segment_ref, error)
+            return
+        if reload_children:
+            self._change_status_locked(
+                scope.document.ref,
+                actor_id=actor_id,
+                segment_ids=(segment_id,),
+                action=SegmentStatusAction.ENABLE,
+            )
 
     def delete_segment(self, segment_ref: SegmentRef) -> None:
         with self._hold_document(segment_ref.document.document_id):
