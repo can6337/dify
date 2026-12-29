@@ -170,6 +170,13 @@ A runtime answer SHALL require a valid action and fields, an authorized recipien
 - **THEN** only one action and its inputs and submitting delivery are accepted
 - **AND** the losing or repeated submission cannot replace that answer or advance the run again
 
+#### Scenario: A delayed resume cannot interrupt a later approval
+
+- **GIVEN** a Workflow or Chatflow has consumed a form response or timeout and paused again, possibly at the same node
+- **WHEN** the earlier resume request is delivered again
+- **THEN** the new checkpoint remains untouched unless it still waits for a form named by that request
+- **AND** the current approval can still be submitted and resume the run
+
 #### Scenario: Messaging update failure does not undo acceptance
 
 - **GIVEN** an otherwise valid response settles a form with outstanding messaging cards

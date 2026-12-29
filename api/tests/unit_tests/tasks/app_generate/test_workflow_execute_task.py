@@ -68,6 +68,7 @@ from extensions.ext_redis import RedisClientWrapper
 from graphon.engine.filter import ResponseStreamFilter
 from graphon.engine.layer import Layer
 from graphon.entities import WorkflowStartReason
+from graphon.entities.pause_reason import HitlRequired  # pyrefly: ignore[deprecated] - Stored Human Input checkpoints.
 from graphon.enums import WorkflowExecutionStatus
 from graphon.runtime import RuntimeState, VariablePool
 from libs.broadcast_channel.redis.sharded_channel import ShardedTopic
@@ -421,7 +422,9 @@ def _persist_resumption_models(
             session.add(message)
 
 
-def _dump_resumption_context(entity: AdvancedChatAppGenerateEntity | WorkflowAppGenerateEntity) -> str:
+def _dump_resumption_context(
+    entity: AdvancedChatAppGenerateEntity | WorkflowAppGenerateEntity, *, waiting_sessions: tuple[str, ...] = ()
+) -> str:
     """Serialize the state that a paused run of the persisted workflow leaves in storage."""
     wrapper = (
         _AdvancedChatAppGenerateEntityWrapper(entity=entity)
@@ -429,6 +432,11 @@ def _dump_resumption_context(entity: AdvancedChatAppGenerateEntity | WorkflowApp
         else _WorkflowGenerateEntityWrapper(entity=entity)
     )
     runtime_state = RuntimeState(workflow_id="wf-id", variable_pool=VariablePool(), start_at=0.0)
+    for session_id in waiting_sessions:
+        runtime_state.graph_execution.pause(
+            # pyrefly: ignore[deprecated] - Stored Human Input checkpoints.
+            HitlRequired(session_id=session_id, node_id="approval", node_title="Review")
+        )
     return WorkflowResumptionContext(
         generate_entity=wrapper, serialized_graph_runtime_state=runtime_state.dumps()
     ).dumps()
@@ -441,6 +449,7 @@ def _pause_run(
     entity: AdvancedChatAppGenerateEntity | WorkflowAppGenerateEntity,
     *,
     conversation_id: str | None = None,
+    waiting_sessions: tuple[str, ...] = (),
 ) -> list[tuple[str, Mapping[str, object]]]:
     """Persist a paused run "run-id" and record its cancellation reset and app resume in call order.
 
@@ -455,7 +464,7 @@ def _pause_run(
     entity.app_config = WorkflowUIBasedAppConfig(
         tenant_id="tenant-id", app_id="app-id", app_mode=app_mode, workflow_id="wf-id"
     )
-    state = _dump_resumption_context(entity).encode()
+    state = _dump_resumption_context(entity, waiting_sessions=waiting_sessions).encode()
     monkeypatch.setattr("repositories.sqlalchemy_api_workflow_run_repository.storage.load", lambda _key: state)
     module = workflow_execute_task_module
     monkeypatch.setattr(module, "db", _DatabaseStub(engine=engine))
@@ -1534,6 +1543,37 @@ def test_resume_app_execution_queries_message_by_conversation_and_workflow_run(
     assert isinstance(message, Message)
     assert message.id == "expected-message-id"
     assert resumed["knowledge_retrieval"] is knowledge_retrieval
+
+
+# spec: human-input-v2-forms/a-delayed-resume-cannot-interrupt-a-later-approval
+def test_redelivered_form_resume_leaves_a_later_approval_pending(
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_engine: Engine,
+    sqlite_session_factory: sessionmaker[Session],
+    knowledge_retrieval: KnowledgeRetriever,
+) -> None:
+    calls = _pause_run(
+        monkeypatch,
+        sqlite_engine,
+        sqlite_session_factory,
+        _build_workflow_generate_entity(stream=False),
+        waiting_sessions=("hitlv2:second",),
+    )
+    _resume_app_execution(
+        {"workflow_run_id": "run-id", "human_input_session_ids": ["hitlv2:first"]},
+        knowledge_retrieval=knowledge_retrieval,
+    )
+
+    _assert_run_claimed(sqlite_session_factory, claimed=False)
+    assert calls == []
+
+    # A batch of timeouts can still refer to a branch waiting in this checkpoint.
+    _resume_app_execution(
+        {"workflow_run_id": "run-id", "human_input_session_ids": ["hitlv2:first", "hitlv2:second"]},
+        knowledge_retrieval=knowledge_retrieval,
+    )
+    _assert_run_claimed(sqlite_session_factory, claimed=True)
+    assert [name for name, _ in calls] == ["clear", "workflow"]
 
 
 def test_resume_app_execution_propagates_pause_state_load_failure(

@@ -48,6 +48,7 @@ from extensions.otel.runtime import is_instrument_flag_enabled
 from graphon.engine.filter import ResponseStreamFilter
 from graphon.engine.layer import Layer
 from graphon.entities import WorkflowStartReason
+from graphon.entities.pause_reason import PauseReasonType
 from graphon.enums import WorkflowExecutionStatus
 from graphon.runtime import RuntimeState
 from libs.datetime_utils import naive_utc_now
@@ -720,6 +721,25 @@ def _reconcile_trigger_result(
         raise WorkflowTriggerPublicationError(f"Cannot publish workflow result: {workflow_run_id}") from error
 
 
+class _ResumeRequest(BaseModel):
+    workflow_run_id: str
+    human_input_session_ids: frozenset[str] | None = None
+
+    def matches_pause(self, state: RuntimeState) -> bool:
+        """Accept legacy and non-form requests, or an approval still pending in this checkpoint.
+
+        A loop can visit the same node more than once. A parallel branch can
+        keep the same approval across several pauses. The session identifies
+        that particular approval in both cases.
+        """
+        if self.human_input_session_ids is None:
+            return True
+        return any(
+            reason.TYPE == PauseReasonType.HITL_REQUIRED and reason.session_id in self.human_input_session_ids
+            for reason in state.graph_execution.pause_reasons
+        )
+
+
 def _resume_app_execution(
     payload: dict[str, Any],
     *,
@@ -727,14 +747,17 @@ def _resume_app_execution(
     reconcile_only: bool = False,
 ) -> None:
     """Correlate resume and reconciliation attempts, restoring the caller even after a failed claim."""
-    workflow_run_id = payload["workflow_run_id"]
-    with workflow_logging_context(workflow_run_id=workflow_run_id):
+    request = _ResumeRequest.model_validate(payload)
+    with workflow_logging_context(workflow_run_id=request.workflow_run_id):
         set_correlation_span_attributes()
-        _resume_saved_run(workflow_run_id, knowledge_retrieval=knowledge_retrieval, reconcile_only=reconcile_only)
+        _resume_saved_run(request, knowledge_retrieval=knowledge_retrieval, reconcile_only=reconcile_only)
 
 
-def _resume_saved_run(workflow_run_id: str, *, knowledge_retrieval: KnowledgeRetriever, reconcile_only: bool) -> None:
-    """Restore the saved run and its original workflow entry before claiming the pause."""
+def _resume_saved_run(
+    request: _ResumeRequest, *, knowledge_retrieval: KnowledgeRetriever, reconcile_only: bool
+) -> None:
+    """Restore a matching checkpoint without claiming a later, unrelated pause."""
+    workflow_run_id = request.workflow_run_id
 
     session_factory = sessionmaker(bind=db.engine, expire_on_commit=False)
     if _reconcile_trigger_result(
@@ -757,6 +780,10 @@ def _resume_saved_run(workflow_run_id: str, *, knowledge_retrieval: KnowledgeRet
     except Exception:
         logger.exception("Failed to load resumption context for workflow run %s", workflow_run_id)
         raise
+
+    if not request.matches_pause(graph_runtime_state):
+        logger.info("Skipping stale Human Input resume for workflow run %s, pause %s", workflow_run_id, pause_entity.id)
+        return
 
     generate_entity = resumption_context.get_generate_entity()
 

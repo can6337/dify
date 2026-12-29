@@ -451,7 +451,10 @@ def test_post_accepts_a_different_user_and_resumes_after_commit(approval: Approv
     assert response.status_code == 200, response.json
     assert response.json == {}
     assert approval.submission() == _INPUTS
-    assert approval.published == [{"payload": {"workflow_run_id": approval.run_id}}]
+    expected_payload: dict[str, object] = {"workflow_run_id": approval.run_id}
+    if approval.version == "2":
+        expected_payload["human_input_session_ids"] = [f"hitlv2:{approval.form_id}"]
+    assert approval.published == [{"payload": expected_payload}]
     with approval.sessions() as session:
         if approval.version == "1":
             legacy = session.get(LegacyForm, approval.form_id)

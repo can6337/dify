@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 import secrets
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
@@ -131,6 +131,10 @@ class EmailOutbox:
         if self.failure is not None:
             raise self.failure
         self.on_send(candidate, to=to, subject=subject, html=html)
+
+
+def _form_resume_request(form_id: str) -> dict[str, object]:
+    return {"payload": {"workflow_run_id": _RUN, "human_input_session_ids": [f"hitlv2:{form_id}"]}}
 
 
 def _pause_state(form_id: str, *, node_version: str = "2") -> str:
@@ -1035,10 +1039,10 @@ def test_timeout_task_reloads_changes_made_while_it_was_queued(
             form.global_timeout_deadline = naive_utc_now() - timedelta(seconds=1)
     resume_calls: list[str] = []
 
-    def resume(run_id: str) -> None:
+    def resume(run_id: str, _form_ids: Sequence[str]) -> None:
         resume_calls.append(run_id)
 
-    monkeypatch.setattr("services.human_input_v2.form_service._enqueue_resume", resume)
+    monkeypatch.setattr("services.human_input_v2.form_service.enqueue_form_resume", resume)
 
     human_input_timeout_tasks.handle_human_input_v2_timeout(**timeout_publications[-1])
 
@@ -1063,10 +1067,11 @@ def test_repeated_timeout_task_requests_only_one_resume(context: Context, monkey
         session.get_one(HumanInputForm, created.form.id).expiration_time = naive_utc_now() - timedelta(minutes=1)
     resume_calls: list[str] = []
 
-    def resume(run_id: str) -> None:
+    def resume(run_id: str, form_ids: Sequence[str]) -> None:
+        assert list(form_ids) == [created.form.id]
         resume_calls.append(run_id)
 
-    monkeypatch.setattr("services.human_input_v2.form_service._enqueue_resume", resume)
+    monkeypatch.setattr("services.human_input_v2.form_service.enqueue_form_resume", resume)
 
     handle_human_input_v2_timeout(tenant_id=_TENANT, app_id=_APP, workflow_run_id=_RUN)
     handle_human_input_v2_timeout(tenant_id=_TENANT, app_id=_APP, workflow_run_id=_RUN)
@@ -1087,10 +1092,10 @@ def test_timeout_task_does_not_handle_a_run_outside_its_owner_scope(
         session.get_one(HumanInputForm, created.form.id).expiration_time = naive_utc_now() - timedelta(minutes=1)
     resume_calls: list[str] = []
 
-    def resume(run_id: str) -> None:
+    def resume(run_id: str, _form_ids: Sequence[str]) -> None:
         resume_calls.append(run_id)
 
-    monkeypatch.setattr("services.human_input_v2.form_service._enqueue_resume", resume)
+    monkeypatch.setattr("services.human_input_v2.form_service.enqueue_form_resume", resume)
     task_arguments = {"tenant_id": _TENANT, "app_id": _APP, "workflow_run_id": _RUN}
     task_arguments[mismatched_field] = str(uuid4())
 
@@ -1111,7 +1116,7 @@ def test_scheduled_timeouts_commit_all_due_forms_before_one_resume(
     context: Context, monkeypatch: pytest.MonkeyPatch, limit: int, dispatch_timeouts: Callable[..., None]
 ) -> None:
     from core.db.session_factory import session_factory
-    from services.human_input_v2 import form_service
+    from tasks.app_generate.workflow_execute_task import resume_app_execution
 
     forms = [
         context.service.prepare_form(
@@ -1125,24 +1130,23 @@ def test_scheduled_timeouts_commit_all_due_forms_before_one_resume(
         for form in forms:
             session.get_one(HumanInputForm, form.id).expiration_time = naive_utc_now() - timedelta(minutes=1)
 
-    def enqueue(run_id: str) -> None:
-        assert run_id == _RUN
+    resume_calls: list[dict[str, object]] = []
+
+    def enqueue(*, kwargs: dict[str, object]) -> None:
         with context.sessions() as session:
             assert all(
                 session.get_one(HumanInputForm, form.id).status == HumanInputFormStatus.TIMEOUT for form in forms
             )
-
-    resume_calls: list[str] = []
-    original_enqueue = enqueue
-
-    def enqueue_resume(run_id: str) -> None:
-        resume_calls.append(run_id)
-        original_enqueue(run_id)
+        resume_calls.append(kwargs)
 
     monkeypatch.setattr(session_factory, "create_session", context.sessions)
-    monkeypatch.setattr(form_service, "_enqueue_resume", enqueue_resume)
+    monkeypatch.setattr(resume_app_execution, "apply_async", enqueue)
     dispatch_timeouts(limit=limit)
-    assert resume_calls == [_RUN]
+    (request,) = resume_calls
+    payload = request["payload"]
+    assert isinstance(payload, dict)
+    assert payload["workflow_run_id"] == _RUN
+    assert set(payload["human_input_session_ids"]) == {f"hitlv2:{form.id}" for form in forms}
 
 
 @pytest.mark.parametrize("limit", [1, 100])
@@ -1164,11 +1168,11 @@ def test_scheduled_global_expiration_wins_over_an_earlier_node_timeout(
 
     enqueue_calls: list[str] = []
 
-    def enqueue(run_id: str) -> None:
+    def enqueue(run_id: str, _form_ids: Sequence[str]) -> None:
         enqueue_calls.append(run_id)
 
     monkeypatch.setattr(session_factory, "create_session", context.sessions)
-    monkeypatch.setattr(form_service, "_enqueue_resume", enqueue)
+    monkeypatch.setattr(form_service, "enqueue_form_resume", enqueue)
     dispatch_timeouts(limit=limit)
     with context.sessions() as session:
         assert session.get_one(WorkflowRun, _RUN).status == WorkflowExecutionStatus.STOPPED
@@ -1205,11 +1209,11 @@ def test_node_timeout_batch_rolls_back_all_forms_if_a_later_write_fails(
 
     enqueue_calls: list[str] = []
 
-    def enqueue(run_id: str) -> None:
+    def enqueue(run_id: str, _form_ids: Sequence[str]) -> None:
         enqueue_calls.append(run_id)
 
     monkeypatch.setattr(SQLAlchemyFormRepository, "timeout_form", fail_later_write)
-    monkeypatch.setattr(form_service, "_enqueue_resume", enqueue)
+    monkeypatch.setattr(form_service, "enqueue_form_resume", enqueue)
     with pytest.raises(SQLAlchemyError, match="Write failed"):
         context.handle_timeouts()
     with context.sessions() as session:
@@ -1229,10 +1233,10 @@ def test_node_timeout_never_resumes_a_terminal_run(
         session.get_one(WorkflowRun, _RUN).status = status
     enqueue_calls: list[str] = []
 
-    def enqueue(run_id: str) -> None:
+    def enqueue(run_id: str, _form_ids: Sequence[str]) -> None:
         enqueue_calls.append(run_id)
 
-    monkeypatch.setattr(form_service, "_enqueue_resume", enqueue)
+    monkeypatch.setattr(form_service, "enqueue_form_resume", enqueue)
     context.handle_timeouts()
     with context.sessions() as session:
         assert session.get_one(WorkflowRun, _RUN).status == status
@@ -1257,10 +1261,10 @@ def test_global_expiration_stops_run_without_requesting_node_resume(
         session.add(pause)
     enqueue_calls: list[str] = []
 
-    def enqueue(run_id: str) -> None:
+    def enqueue(run_id: str, _form_ids: Sequence[str]) -> None:
         enqueue_calls.append(run_id)
 
-    monkeypatch.setattr(form_service, "_enqueue_resume", enqueue)
+    monkeypatch.setattr(form_service, "enqueue_form_resume", enqueue)
     context.handle_timeouts()
     with context.sessions() as session:
         assert session.get_one(HumanInputForm, result.form.id).status == HumanInputFormStatus.EXPIRED
@@ -1295,12 +1299,12 @@ def test_scheduled_timeout_does_not_rescan_terminal_forms(
     monkeypatch.setattr(session_factory, "create_session", context.sessions)
     resume_calls: list[str] = []
 
-    def enqueue(run_id: str) -> None:
+    def enqueue(run_id: str, _form_ids: Sequence[str]) -> None:
         resume_calls.append(run_id)
         if len(resume_calls) == 1:
             raise OperationalError("broker unavailable")
 
-    monkeypatch.setattr(form_service, "_enqueue_resume", enqueue)
+    monkeypatch.setattr(form_service, "enqueue_form_resume", enqueue)
     with pytest.raises(OperationalError, match="broker unavailable"):
         dispatch_timeouts()
     dispatch_timeouts()
@@ -2294,7 +2298,7 @@ def test_card_publication_failure_keeps_other_deliveries_and_workflow_resume(
         account_id=_ACCOUNT, form_token=token, action="approve", inputs={"note": "Accepted"}
     )
     assert len(published) == len(deliveries)
-    assert resumed == [{"payload": {"workflow_run_id": _RUN}}]
+    assert resumed == [_form_resume_request(form_id)]
     with context.sessions() as session:
         assert session.get_one(HumanInputForm, form_id).status == HumanInputFormStatus.SUBMITTED
     assert "Failed to enqueue Human Input IM card update" in caplog.text
@@ -2423,7 +2427,7 @@ def test_console_approve_http_commits_before_resuming(
     assert duplicate.json["code"] == "already_submitted"
     unknown = client.post("/form/human-input/v2/unknown", json={"inputs": {"note": "Changed"}, "action": "approve"})
     assert unknown.status_code == 404
-    assert published == [{"payload": {"workflow_run_id": _RUN}}]
+    assert published == [_form_resume_request(form_id)]
 
 
 def test_console_approval_rejects_invalid_submission(
@@ -2596,7 +2600,7 @@ def test_console_approval_preserves_first_submission(
         assert form.submission is not None
         assert form.submission.raw_submission_inputs == {"note": " First "}
         assert form.submission.normalized_submission_data == {"note": StringSegment(value=" First ")}
-    assert enqueue_calls == [{"payload": {"workflow_run_id": _RUN}}]
+    assert enqueue_calls == [_form_resume_request(form_id)]
 
 
 def test_console_approval_requires_paused_workflow(
@@ -2684,7 +2688,7 @@ def test_console_approval_requires_committed_active_pause(
     service.submit_console_form(account_id=_ACCOUNT, form_token=token, action="approve", inputs={"note": "Approved"})
     with context.sessions() as session:
         assert session.get_one(HumanInputForm, form_id).status == HumanInputFormStatus.SUBMITTED
-    assert enqueue_calls == [{"payload": {"workflow_run_id": _RUN}}]
+    assert enqueue_calls == [_form_resume_request(form_id)]
 
 
 def test_console_approval_uses_frozen_select_options(
@@ -3262,7 +3266,7 @@ def test_web_app_approval_commits_before_resuming_and_preserves_first_submission
     assert reread.status_code == 409
     assert reread.json is not None
     assert reread.json["code"] == "already_submitted"
-    assert published == [{"payload": {"workflow_run_id": _RUN}}]
+    assert published == [_form_resume_request(form_id)]
 
 
 def test_web_app_approval_requires_passport(
@@ -3692,7 +3696,7 @@ def test_public_form_submission_commits_form_and_audit_before_resuming(
     assert duplicate.status_code == 412
     assert duplicate.json is not None
     assert duplicate.json["code"] == "human_input_form_submitted"
-    assert published == [{"payload": {"workflow_run_id": _RUN}}]
+    assert published == [_form_resume_request(approval.form_id)]
 
 
 def test_reading_public_definition_does_not_authorize_or_consume_submission_proof(

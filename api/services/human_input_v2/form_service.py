@@ -25,6 +25,7 @@ from core.human_input_v2.entities import DebugChannel
 from core.human_input_v2.shared.values import AccountId, ContactId, NormalizedEmail, TenantId
 from core.workflow.human_input_adapter import EmailDeliveryConfig
 from core.workflow.nodes.human_input.enums import HumanInputFormKind, HumanInputFormStatus, TimeoutUnit
+from core.workflow.nodes.human_input.session_binding import default_session_binding
 from core.workflow.nodes.human_input_v2.entities import (
     AllWorkspaceContacts,
     Contact,
@@ -446,7 +447,7 @@ def handle_form_timeouts(
     forms and evaluate deadlines using the current database time.
     Lock individual forms only when applying their state transitions.
     """
-    resume = False
+    timed_out_ids: list[str] = []
     with session_factory() as session, session.begin():
         workflow_run_repository = WorkflowRepositoryFactory.create_api_workflow_run_repository(session_factory)
         # Keep the run-before-form lock order shared with submission.
@@ -468,9 +469,9 @@ def handle_form_timeouts(
             _handle_global_expiration(session, workflow_run_repository, repository, run, globally_expired)
         else:
             node_timeouts = tuple(form for form in batch.forms if form.expiration_time <= batch.now)
-            resume = _handle_node_timeouts(repository, run, node_timeouts)
-    if resume:
-        _enqueue_resume(workflow_run_id)
+            timed_out_ids = _handle_node_timeouts(repository, run, node_timeouts)
+    if timed_out_ids:
+        enqueue_form_resume(workflow_run_id, timed_out_ids)
 
 
 def _handle_global_expiration(
@@ -488,23 +489,29 @@ def _handle_global_expiration(
         )
 
 
-def _handle_node_timeouts(repository: SQLAlchemyFormRepository, run: WorkflowRun, forms: Sequence[Form]) -> bool:
-    timed_out = False
+def _handle_node_timeouts(repository: SQLAlchemyFormRepository, run: WorkflowRun, forms: Sequence[Form]) -> list[str]:
+    """Settle due forms under the run lock and return the timeouts eligible to resume the run."""
+    timed_out_ids: list[str] = []
     for form in forms:
         settled = repository.timeout_form(form.id)
         assert settled is not None
         if settled.status == HumanInputFormStatus.TIMEOUT:
-            timed_out = True
-    return timed_out and run.status in (WorkflowExecutionStatus.RUNNING, WorkflowExecutionStatus.PAUSED)
+            timed_out_ids.append(settled.id)
+    return timed_out_ids if run.status in (WorkflowExecutionStatus.RUNNING, WorkflowExecutionStatus.PAUSED) else []
 
 
-def _enqueue_resume(workflow_run_id: str) -> None:
+def enqueue_form_resume(workflow_run_id: str, form_ids: Sequence[str]) -> None:
+    """Publish one resume for committed V2 submissions or timeouts from the same run.
+
+    A redelivery may arrive at a different pause. Include only the sessions
+    settled by this request so the worker can check the saved graph.
+    """
     # Import at the task boundary to keep task bootstrap out of service imports.
-
-    # FIX(QuantumGhost): fix the import loop
     from tasks.app_generate.workflow_execute_task import resume_app_execution
 
-    resume_app_execution.apply_async(kwargs={"payload": {"workflow_run_id": workflow_run_id}})
+    session_ids = [default_session_binding.issue_session_id_for_form("2", form_id) for form_id in form_ids]
+    payload = {"workflow_run_id": workflow_run_id, "human_input_session_ids": session_ids}
+    resume_app_execution.apply_async(kwargs={"payload": payload})
 
 
 class _InitiatorFormToken(NamedTuple):

@@ -57,6 +57,7 @@ from services.human_input_v2.email_otp_service import (
     OtpFailure,
     VerifiedEmail,
 )
+from services.human_input_v2.form_service import enqueue_form_resume
 
 _STRING = TypeAdapter(str)
 _FILE = TypeAdapter(dict[str, JsonValue])
@@ -538,10 +539,9 @@ class HumanInputSubmissionService:
 
     @staticmethod
     def _enqueue_resume(form: Form) -> None:
+        """Ask the worker to consume this accepted runtime form after commit."""
         if form.workflow_run_id is not None:
-            from tasks.app_generate.workflow_execute_task import resume_app_execution
-
-            resume_app_execution.apply_async(kwargs={"payload": {"workflow_run_id": form.workflow_run_id}})
+            enqueue_form_resume(form.workflow_run_id, (form.id,))
 
     @staticmethod
     def _authorize_openapi(session: Session, *, actor: AccountId | WebAppFormActor, token_hash: str) -> _AuthorizedForm:
