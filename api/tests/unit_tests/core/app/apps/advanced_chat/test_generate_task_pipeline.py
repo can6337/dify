@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Generator
 from contextlib import contextmanager, nullcontext
 from datetime import datetime
@@ -83,6 +84,7 @@ from models.workflow import WorkflowType as ModelWorkflowType
 from repositories.file.upload_file_repository import UploadFileRepository
 from repositories.sqlalchemy_api_workflow_run_repository import DifyAPISQLAlchemyWorkflowRunRepository
 from services.errors.file import UploadFileReferenceNotFoundError
+from services.knowledge.entities.citation import RetrievalSourceMetadata
 from tests.helpers.unit.model_factories import make_upload_file
 from tests.workflow_test_utils import build_test_variable_pool
 
@@ -357,13 +359,15 @@ def _recording_commits(timeline: list[str]) -> Generator[None]:
         sqlalchemy_event.remove(Session, "after_commit", record_commit)
 
 
-def _make_pipeline(message: MessageSnapshot | None = None) -> AdvancedChatAppGenerateTaskPipeline:
+def _make_pipeline(
+    message: MessageSnapshot | None = None, *, show_retrieve_source: bool = False
+) -> AdvancedChatAppGenerateTaskPipeline:
     """Build a real pipeline for a fresh message or a persisted pause snapshot."""
     app_config = WorkflowUIBasedAppConfig(
         tenant_id="tenant",
         app_id="app",
         app_mode=AppMode.ADVANCED_CHAT,
-        additional_features=AppAdditionalFeatures(),
+        additional_features=AppAdditionalFeatures(show_retrieve_source=show_retrieve_source),
         variables=[],
         workflow_id="workflow-id",
     )
@@ -440,6 +444,66 @@ def _persist_message(session: Session, *, message_id: str = "message-id") -> Mes
     session.add(message)
     session.commit()
     return message
+
+
+# spec: workflow-execution/resumed-chatflows-retain-citations-and-per-node-reasoning
+def test_resume_preserves_sources_and_reasoning_before_the_first_answer(sqlite_session: Session) -> None:
+    """A later retrieval must keep the original citation in the live reply and in history."""
+    message = _persist_message(sqlite_session)
+    first = RetrievalSourceMetadata(dataset_id="kb", document_id="a", content="original", position=1)
+    message.message_metadata = json.dumps(
+        {
+            "retriever_resources": [first.model_dump(), {"score": "invalid"}],
+            "reasoning": {"early": "first", "broken": None},
+            "usage": {"total_tokens": 999},
+        }
+    )
+    sqlite_session.commit()
+    pipeline = _make_pipeline(MessageSnapshot.from_message(message), show_retrieve_source=True)
+    event = QueueRetrieverResourcesEvent(
+        retriever_resources=[
+            RetrievalSourceMetadata(dataset_id="kb", document_id="a", content="another chunk"),
+            RetrievalSourceMetadata(dataset_id="kb", document_id="b", content="second"),
+        ]
+    )
+    list(pipeline._handle_retriever_resources_event(event))
+    list(pipeline._handle_text_chunk_event(QueueTextChunkEvent(text="result")))
+    state = RuntimeState(workflow_id="workflow-id", variable_pool=VariablePool(), start_at=0.0)
+    (end,) = pipeline._handle_advanced_chat_message_end_event(
+        QueueAdvancedChatMessageEndEvent(), graph_runtime_state=state
+    )
+
+    assert isinstance(end, MessageEndStreamResponse)
+    sqlite_session.refresh(message)
+    assert message.answer == "result"
+    assert end.metadata["retriever_resources"] == message.retriever_resources
+    assert [(r["position"], r["content"]) for r in message.retriever_resources] == [(1, "original"), (2, "second")]
+    assert end.metadata["reasoning"] == message.message_metadata_dict["reasoning"] == {"early": "first"}
+    assert message.message_metadata_dict["usage"]["total_tokens"] == 0
+
+
+@pytest.mark.parametrize(
+    ("status", "metadata", "expected"),
+    [
+        (
+            MessageStatus.PAUSED,
+            '{"reasoning":{"llm":"earlier"},"retriever_resources":[{"position":1}]}',
+            {"llm": "earlier"},
+        ),
+        (MessageStatus.NORMAL, '{"reasoning":{"llm":"earlier"}}', {}),
+        (MessageStatus.PAUSED, "invalid JSON", {}),
+    ],
+)
+def test_saved_metadata_respects_message_status_and_disabled_sources(
+    status: MessageStatus, metadata: str, expected: dict[str, str]
+) -> None:
+    """Disabled sources stay hidden even when the paused message has citations."""
+    message = MessageSnapshot(
+        id="message-id", query="hello", created_at=naive_utc_now(), status=status, answer="", message_metadata=metadata
+    )
+    end = _make_pipeline(message)._message_end_to_stream_response()
+    assert end.metadata["retriever_resources"] == []
+    assert end.metadata["reasoning"] == expected
 
 
 @pytest.mark.parametrize(

@@ -9,8 +9,10 @@ from threading import Thread
 from typing import Any
 
 from dify_trace_sdk.events import MessageCompleted
+from pydantic import OnErrorOmit, TypeAdapter, ValidationError
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
+from typing_extensions import TypedDict
 
 from core.app.apps.base_app_queue_manager import AppQueueManager, PublishFrom
 from core.app.apps.common.graph_runtime_state_support import GraphRuntimeStateSupport
@@ -92,8 +94,19 @@ from models.model import AppMode
 from models.workflow import Workflow, WorkflowRun
 from repositories.file.upload_file_repository import lock_and_validate_owned_upload_files_in_session
 from services.file_reference_parser import trusted_upload_file_ids
+from services.knowledge.entities.citation import RetrievalSourceMetadata
 
 logger = logging.getLogger(__name__)
+
+
+class _PausedMessageMetadata(TypedDict, total=False):
+    """Fields accumulated across attempts. Ignore invalid legacy entries independently."""
+
+    retriever_resources: OnErrorOmit[list[OnErrorOmit[RetrievalSourceMetadata]]]
+    reasoning: OnErrorOmit[dict[str, OnErrorOmit[str]]]
+
+
+_paused_metadata = TypeAdapter(_PausedMessageMetadata)
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,15 +144,18 @@ class MessageSnapshot:
     created_at: datetime
     status: MessageStatus
     answer: str
+    message_metadata: str | None = None
 
     @classmethod
     def from_message(cls, message: Message) -> "MessageSnapshot":
+        """Capture the loaded message and its saved metadata before releasing the session."""
         return cls(
             id=message.id,
             query=message.query,
             created_at=message.created_at,
             status=message.status,
             answer=message.answer,
+            message_metadata=message.message_metadata if message.status == MessageStatus.PAUSED else None,
         )
 
 
@@ -195,12 +211,12 @@ class AdvancedChatAppGenerateTaskPipeline(GraphRuntimeStateSupport):
         )
 
         self._task_state = WorkflowTaskState()
-        self._seed_task_state_from_message(message)
         self._message_cycle_manager = MessageCycleManager(
             application_generate_entity=application_generate_entity, task_state=self._task_state
         )
 
         self._application_generate_entity = application_generate_entity
+        self._seed_task_state_from_message(message)
         self._workflow_id = workflow.id
         self._workflow_features_dict = workflow.features_dict
         self._workflow_tenant_id = workflow.tenant_id
@@ -217,8 +233,27 @@ class AdvancedChatAppGenerateTaskPipeline(GraphRuntimeStateSupport):
         self._seed_graph_runtime_state_from_queue_manager()
 
     def _seed_task_state_from_message(self, message: MessageSnapshot) -> None:
-        if message.status == MessageStatus.PAUSED and message.answer:
-            self._task_state.answer = message.answer
+        """Resume the paused turn even when it collected sources before its first text chunk.
+
+        Keep the saved answer if metadata is unreadable. The runtime supplies cumulative usage.
+        """
+        if message.status != MessageStatus.PAUSED:
+            return
+        self._task_state.answer = message.answer
+        if not message.message_metadata:
+            return
+        try:
+            saved = _paused_metadata.validate_json(message.message_metadata)
+        except ValidationError:
+            logger.warning("Skipping unreadable paused metadata for message %s", message.id)
+            return
+
+        self._task_state.metadata.reasoning = saved.get("reasoning", {})
+        sources = saved.get("retriever_resources")
+        if sources and self._application_generate_entity.app_config.additional_features:
+            self._message_cycle_manager.handle_retriever_resources(
+                QueueRetrieverResourcesEvent(retriever_resources=sources)
+            )
 
     def process(
         self,

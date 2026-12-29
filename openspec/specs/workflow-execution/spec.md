@@ -185,6 +185,13 @@ Stopping a `running` task SHALL drop queued unstarted nodes, allow in-flight nod
 
 Reaching one or more Human Input nodes (including parallel branches, while rejecting unsupported nested Workflow-Tool contexts) SHALL checkpoint the frozen graph, variable pool, elapsed time, container state, and stream progress, mark the run `paused`, and close the initial stream. Reconnecting subscribers MAY replay state and bridge pauses. Form submission or timeout SHALL re-verify end-user connections, claim resumption once, avoid duplicating streamed `Answer` text, and re-pause or finish.
 
+#### Scenario: Resumed Chatflows retain citations and per-node reasoning
+
+- **GIVEN** a Chatflow with citation display enabled has collected sources and separated LLM reasoning before pausing for Human Input
+- **WHEN** the user resumes the turn and later nodes cite a previous document and a new one
+- **THEN** `message_end` and the reloaded message retain the sources in first-seen order without duplicating the previous document
+- **AND** the message retains the earlier reasoning even if no answer text preceded the pause
+
 #### Scenario: Parallel Human Input branches pause together, replay waiting state on reconnect, and resume incrementally
 
 - **GIVEN** a Workflow or Chatflow that streams an initial prefix and reaches two parallel Human Input nodes `H1` and `H2`
