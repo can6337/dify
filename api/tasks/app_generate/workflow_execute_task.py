@@ -4,6 +4,7 @@ import logging
 import sys
 import uuid
 from collections.abc import Generator, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from functools import partial
@@ -71,6 +72,7 @@ from services.end_user_connections.errors import ConnectionError, ConnectionIden
 from services.file_adapters import build_file_service
 from services.human_input_v2.submission_service import HumanInputSubmissionService
 from services.knowledge.retrieval.retrieval import KnowledgeRetriever
+from services.workflow.persistence import WorkflowExecutionRepository, WorkflowNodeExecutionRepository
 from services.workflow.tool_credentials import requires_end_user_connections
 from services.workflow_execution_identity import build_workflow_execution_identity
 from services.workflow_run_agg import WorkflowRunAgg
@@ -750,6 +752,10 @@ def _resume_saved_run(workflow_run_id: str, *, knowledge_retrieval: KnowledgeRet
         logger.warning("No pause entity found for workflow run %s", workflow_run_id)
         return
 
+    if pause_entity.resumed_at is not None:
+        logger.info("Workflow run %s has already resumed", workflow_run_id)
+        return
+
     try:
         resumption_context = WorkflowResumptionContext.loads(pause_entity.get_state().decode())
         graph_runtime_state = RuntimeState.from_snapshot(resumption_context.serialized_graph_runtime_state)
@@ -913,6 +919,21 @@ def _resume_saved_run(workflow_run_id: str, *, knowledge_retrieval: KnowledgeRet
     if isinstance(generate_entity, WorkflowAppGenerateEntity) and generate_entity.root_node_id is None:
         generate_entity.root_node_id = resumption_context.legacy_workflow_root_node_id(workflow_run.graph_dict)
 
+    # Finish fallible reads and writer setup before claiming the checkpoint.
+    # A later delivery cannot safely replay an attempt that may have started.
+    repositories = _prepare_resume_repositories(
+        session_factory=session_factory, app_model=app_model, user=user, workflow_run=workflow_run
+    )
+    trigger_log_id = (
+        _get_resume_trigger_log_id(session_factory, workflow_run_id)
+        if isinstance(generate_entity, WorkflowAppGenerateEntity)
+        else None
+    )
+    pause_config = PauseStateLayerConfig(
+        session_factory=session_factory,
+        state_owner_user_id=workflow.created_by,
+    )
+
     # The resumed attempt reuses the paused run's task ID, so cancellation
     # signals armed against that ID before or during the pause would abort it
     # immediately and report it as stopped by the user. This attempt is starting
@@ -927,11 +948,6 @@ def _resume_saved_run(workflow_run_id: str, *, knowledge_retrieval: KnowledgeRet
         logger.info("Workflow run %s was stopped or resumed by another request", workflow_run_id)
         _reconcile_trigger_result(session_factory, workflow_run_id)
         return
-
-    pause_config = PauseStateLayerConfig(
-        session_factory=session_factory,
-        state_owner_user_id=workflow.created_by,
-    )
 
     match generate_entity:
         case AdvancedChatAppGenerateEntity():
@@ -951,11 +967,12 @@ def _resume_saved_run(workflow_run_id: str, *, knowledge_retrieval: KnowledgeRet
                     session_factory=session_factory,
                     pause_state_config=pause_config,
                     workflow_run_id=workflow_run_id,
-                    workflow_run=workflow_run,
+                    repositories=repositories,
                     session=session,
                 )
         case WorkflowAppGenerateEntity():
-            graph_engine_layers = _get_trigger_resume_layers(session_factory, workflow_run_id)
+            # Exclude time spent waiting for the claim from trigger execution time.
+            graph_engine_layers = (TriggerPostLayer(datetime.now(UTC), trigger_log_id),) if trigger_log_id else ()
             _resume_workflow(
                 knowledge_retrieval=knowledge_retrieval,
                 app_model=app_model,
@@ -967,41 +984,28 @@ def _resume_saved_run(workflow_run_id: str, *, knowledge_retrieval: KnowledgeRet
                 session_factory=session_factory,
                 pause_state_config=pause_config,
                 workflow_run_id=workflow_run_id,
-                workflow_run=workflow_run,
+                repositories=repositories,
                 workflow_run_repo=workflow_run_repo,
                 pause_entity=pause_entity,
                 graph_engine_layers=graph_engine_layers,
             )
 
 
-def _get_trigger_resume_layers(session_factory: sessionmaker[Session], workflow_run_id: str) -> tuple[Layer, ...]:
+def _get_resume_trigger_log_id(session_factory: sessionmaker[Session], workflow_run_id: str) -> str | None:
     with session_factory() as session:
         trigger_log = SQLAlchemyWorkflowTriggerLogRepository(session).get_by_workflow_run_id(workflow_run_id)
-    if trigger_log is None:
-        return ()
-
-    return (TriggerPostLayer(datetime.now(UTC), trigger_log.id),)
+        return trigger_log.id if trigger_log is not None else None
 
 
-def _resume_advanced_chat(
-    *,
-    knowledge_retrieval: KnowledgeRetriever,
-    app_model: App,
-    workflow: Workflow,
-    user: Account | EndUser,
-    conversation: Conversation,
-    message: Message,
-    generate_entity: AdvancedChatAppGenerateEntity,
-    graph_runtime_state: RuntimeState,
-    response_stream_filter: ResponseStreamFilter,
-    session_factory: sessionmaker,
-    pause_state_config: PauseStateLayerConfig,
-    workflow_run_id: str,
-    workflow_run: WorkflowRun,
-    session: Session,
-) -> None:
-    resumed_generate_entity = generate_entity.model_copy(update={"stream": True})
+@dataclass(frozen=True, slots=True)
+class _ResumeRepositories:
+    executions: WorkflowExecutionRepository
+    nodes: WorkflowNodeExecutionRepository
 
+
+def _prepare_resume_repositories(
+    *, session_factory: sessionmaker[Session], app_model: App, user: Account | EndUser, workflow_run: WorkflowRun
+) -> _ResumeRepositories:
     try:
         triggered_from = WorkflowRunTriggeredFrom(workflow_run.triggered_from)
     except ValueError:
@@ -1022,6 +1026,27 @@ def _resume_advanced_chat(
         triggered_from=WorkflowNodeExecutionTriggeredFrom.WORKFLOW_RUN,
         files=build_file_service(session_factory=session_factory),
     )
+    return _ResumeRepositories(executions=workflow_execution_repository, nodes=workflow_node_execution_repository)
+
+
+def _resume_advanced_chat(
+    *,
+    knowledge_retrieval: KnowledgeRetriever,
+    app_model: App,
+    workflow: Workflow,
+    user: Account | EndUser,
+    conversation: Conversation,
+    message: Message,
+    generate_entity: AdvancedChatAppGenerateEntity,
+    graph_runtime_state: RuntimeState,
+    response_stream_filter: ResponseStreamFilter,
+    session_factory: sessionmaker,
+    pause_state_config: PauseStateLayerConfig,
+    workflow_run_id: str,
+    repositories: _ResumeRepositories,
+    session: Session,
+) -> None:
+    resumed_generate_entity = generate_entity.model_copy(update={"stream": True})
 
     generator = AdvancedChatAppGenerator(execution_driver=WorkflowRunAgg.run, knowledge_retrieval=knowledge_retrieval)
 
@@ -1033,8 +1058,8 @@ def _resume_advanced_chat(
             conversation=conversation,
             message=message,
             application_generate_entity=resumed_generate_entity,
-            workflow_execution_repository=workflow_execution_repository,
-            workflow_node_execution_repository=workflow_node_execution_repository,
+            workflow_execution_repository=repositories.executions,
+            workflow_node_execution_repository=repositories.nodes,
             graph_runtime_state=graph_runtime_state,
             pause_state_config=pause_state_config,
             response_stream_filter=response_stream_filter,
@@ -1072,33 +1097,12 @@ def _resume_workflow(
     session_factory: sessionmaker,
     pause_state_config: PauseStateLayerConfig,
     workflow_run_id: str,
-    workflow_run: WorkflowRun,
+    repositories: _ResumeRepositories,
     workflow_run_repo,
     pause_entity,
     graph_engine_layers: Sequence[Layer] = (),
 ) -> None:
     resumed_generate_entity = generate_entity.model_copy(update={"stream": True})
-
-    try:
-        triggered_from = WorkflowRunTriggeredFrom(workflow_run.triggered_from)
-    except ValueError:
-        triggered_from = WorkflowRunTriggeredFrom.APP_RUN
-
-    workflow_execution_repository = WorkflowRepositoryFactory.create_workflow_execution_repository(
-        session_factory=session_factory,
-        tenant_id=app_model.tenant_id,
-        user=user,
-        app_id=app_model.id,
-        triggered_from=triggered_from,
-    )
-    workflow_node_execution_repository = WorkflowRepositoryFactory.create_workflow_node_execution_repository(
-        session_factory=session_factory,
-        tenant_id=app_model.tenant_id,
-        user=user,
-        app_id=app_model.id,
-        triggered_from=WorkflowNodeExecutionTriggeredFrom.WORKFLOW_RUN,
-        files=build_file_service(session_factory=session_factory),
-    )
 
     generator = WorkflowAppGenerator(execution_driver=WorkflowRunAgg.run, knowledge_retrieval=knowledge_retrieval)
 
@@ -1109,8 +1113,8 @@ def _resume_workflow(
             user=user,
             application_generate_entity=resumed_generate_entity,
             graph_runtime_state=graph_runtime_state,
-            workflow_execution_repository=workflow_execution_repository,
-            workflow_node_execution_repository=workflow_node_execution_repository,
+            workflow_execution_repository=repositories.executions,
+            workflow_node_execution_repository=repositories.nodes,
             graph_engine_layers=graph_engine_layers,
             pause_state_config=pause_state_config,
             response_stream_filter=response_stream_filter,

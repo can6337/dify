@@ -88,6 +88,8 @@ from repositories.sqlalchemy_api_workflow_run_repository import (
     DifyAPISQLAlchemyWorkflowRunRepository,
     _PrivateWorkflowPauseEntity,
 )
+from repositories.sqlalchemy_workflow_trigger_log_repository import SQLAlchemyWorkflowTriggerLogRepository
+from repositories.workflow.factory import RepositoryImportError
 from services.app_definition_query_service import ServiceApiEndUserAuthError
 from services.knowledge.retrieval.retrieval import KnowledgeRetriever
 from services.workflow.queue_dispatcher import QueuePriority
@@ -95,12 +97,13 @@ from tasks.app_generate import workflow_execute_task as workflow_execute_task_mo
 from tasks.app_generate.workflow_execute_task import (
     AppExecutionParams,
     _AppRunner,
-    _get_trigger_resume_layers,
+    _prepare_resume_repositories,
     _publish_streaming_response,
     _resume_advanced_chat,
     _resume_app_execution,
     _resume_workflow,
 )
+from tests.helpers.unit.config_override import apply_config_overrides
 from tests.unit_tests.core.workflow.knowledge_retrieval_test_utils import make_knowledge_retriever
 
 
@@ -1128,11 +1131,13 @@ def _resume_chat_stream(
     entity = _build_advanced_chat_generate_entity("conversation-id")
     entity.stream = False
     entity.inputs = {"topic": "resume"}
+    app_model = _make_app()
+    user = _make_account()
     _resume_advanced_chat(
         knowledge_retrieval=knowledge_retrieval,
-        app_model=_make_app(),
+        app_model=app_model,
         workflow=_make_workflow(),
-        user=_make_account(),
+        user=user,
         conversation=_make_conversation(),
         message=_make_message(),
         generate_entity=entity,
@@ -1141,7 +1146,9 @@ def _resume_chat_stream(
         session_factory=session_factory,
         pause_state_config=PauseStateLayerConfig(session_factory=session_factory, state_owner_user_id="account-id"),
         workflow_run_id="workflow-run-id",
-        workflow_run=_make_workflow_run(),
+        repositories=_prepare_resume_repositories(
+            session_factory=session_factory, app_model=app_model, user=user, workflow_run=_make_workflow_run()
+        ),
         session=session,
     )
     return received
@@ -1558,6 +1565,65 @@ def test_resume_app_execution_propagates_pause_state_load_failure(
     assert calls == []
 
 
+# spec: workflow-execution/retry-a-resume-after-preparation-fails
+def test_workflow_can_resume_after_trigger_lookup_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_engine: Engine,
+    sqlite_session_factory: sessionmaker[Session],
+    knowledge_retrieval: KnowledgeRetriever,
+) -> None:
+    calls = _pause_run(
+        monkeypatch, sqlite_engine, sqlite_session_factory, _build_workflow_generate_entity(stream=False)
+    )
+
+    def fail_lookup(_repo: SQLAlchemyWorkflowTriggerLogRepository, workflow_run_id: str) -> Never:
+        raise TimeoutError(f"trigger lookup timed out for {workflow_run_id}")
+
+    payload = {"workflow_run_id": "run-id"}
+    with monkeypatch.context() as fault:
+        fault.setattr(SQLAlchemyWorkflowTriggerLogRepository, "get_by_workflow_run_id", fail_lookup)
+        with pytest.raises(TimeoutError, match="trigger lookup timed out"):
+            _resume_app_execution(payload, knowledge_retrieval=knowledge_retrieval)
+
+    _assert_run_claimed(sqlite_session_factory, claimed=False)
+    assert calls == []
+    _resume_app_execution(payload, knowledge_retrieval=knowledge_retrieval)
+    # A duplicate delivery must leave the active attempt alone even during another outage.
+    monkeypatch.setattr(SQLAlchemyWorkflowTriggerLogRepository, "get_by_workflow_run_id", fail_lookup)
+    _resume_app_execution(payload, knowledge_retrieval=knowledge_retrieval)
+    _assert_run_claimed(sqlite_session_factory, claimed=True)
+    assert [name for name, _ in calls] == ["clear", "workflow"]
+
+
+# spec: workflow-execution/retry-a-resume-after-preparation-fails
+def test_chatflow_can_resume_after_node_repository_setup_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_engine: Engine,
+    sqlite_session_factory: sessionmaker[Session],
+    knowledge_retrieval: KnowledgeRetriever,
+) -> None:
+    calls = _pause_run(
+        monkeypatch,
+        sqlite_engine,
+        sqlite_session_factory,
+        _build_advanced_chat_generate_entity("conversation-id"),
+        conversation_id="conversation-id",
+    )
+    payload = {"workflow_run_id": "run-id"}
+    with monkeypatch.context() as fault:
+        fault.setattr(workflow_execute_task_module, "_resume_advanced_chat", _resume_advanced_chat)
+        apply_config_overrides(fault, CORE_WORKFLOW_NODE_EXECUTION_REPOSITORY="missing_driver.NodeRepository")
+        with pytest.raises(RepositoryImportError, match="missing_driver"):
+            _resume_app_execution(payload, knowledge_retrieval=knowledge_retrieval)
+
+    _assert_run_claimed(sqlite_session_factory, claimed=False)
+    assert calls == []
+    _resume_app_execution(payload, knowledge_retrieval=knowledge_retrieval)
+    _resume_app_execution(payload, knowledge_retrieval=knowledge_retrieval)
+    _assert_run_claimed(sqlite_session_factory, claimed=True)
+    assert [name for name, _ in calls] == ["clear", "chat"]
+
+
 def test_resume_app_execution_abandons_advanced_chat_without_conversation_id(
     monkeypatch: pytest.MonkeyPatch,
     sqlite_engine: Engine,
@@ -1754,14 +1820,20 @@ def test_resume_recovers_legacy_task_before_claiming_pause(
 
 
 def test_triggered_workflow_resume_accepts_community_edition_logical_team_queue(
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_engine: Engine,
     sqlite_session_factory: sessionmaker[Session],
+    knowledge_retrieval: KnowledgeRetriever,
 ) -> None:
+    calls = _pause_run(
+        monkeypatch, sqlite_engine, sqlite_session_factory, _build_workflow_generate_entity(stream=False)
+    )
     with sqlite_session_factory.begin() as session:
         trigger_log = WorkflowTriggerLog(
             tenant_id="tenant-id",
             app_id="app-id",
-            workflow_id="workflow-id",
-            workflow_run_id="workflow-run-id",
+            workflow_id="wf-id",
+            workflow_run_id="run-id",
             root_node_id="root-node-id",
             trigger_metadata="{}",
             trigger_type=AppTriggerType.UNKNOWN,
@@ -1778,8 +1850,10 @@ def test_triggered_workflow_resume_accepts_community_edition_logical_team_queue(
         trigger_log.id = "trigger-log-id"
         session.add(trigger_log)
 
-    layers = _get_trigger_resume_layers(sqlite_session_factory, "workflow-run-id")
+    _resume_app_execution({"workflow_run_id": "run-id"}, knowledge_retrieval=knowledge_retrieval)
 
+    layers = calls[1][1]["graph_engine_layers"]
+    assert isinstance(layers, tuple)
     assert len(layers) == 1
     assert isinstance(layers[0], TriggerPostLayer)
     assert layers[0].trigger_log_id == "trigger-log-id"
@@ -1840,18 +1914,22 @@ def _resume_workflow_stream(
     monkeypatch.setattr("repositories.sqlalchemy_api_workflow_run_repository.storage.delete", lambda _key: None)
     entity = _build_workflow_generate_entity(stream=False)
     entity.inputs = {"topic": "resume"}
+    app_model = _make_app()
+    user = _make_account()
     _resume_workflow(
         knowledge_retrieval=knowledge_retrieval,
-        app_model=_make_app(),
+        app_model=app_model,
         workflow=_make_workflow(),
-        user=_make_account(),
+        user=user,
         generate_entity=entity,
         graph_runtime_state=RuntimeState(workflow_id="workflow-id", variable_pool=VariablePool(), start_at=0.0),
         response_stream_filter=ResponseStreamFilter(),
         session_factory=session_factory,
         pause_state_config=PauseStateLayerConfig(session_factory=session_factory, state_owner_user_id="account-id"),
         workflow_run_id="workflow-run-id",
-        workflow_run=_make_workflow_run(),
+        repositories=_prepare_resume_repositories(
+            session_factory=session_factory, app_model=app_model, user=user, workflow_run=_make_workflow_run()
+        ),
         workflow_run_repo=repository,
         pause_entity=_PrivateWorkflowPauseEntity(pause_model=pause),
         graph_engine_layers=layers,
