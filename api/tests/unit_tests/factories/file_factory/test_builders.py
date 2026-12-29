@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from httpx import Response
+from sqlalchemy import Engine, event
 from sqlalchemy.orm import Session
 
 from core.app.entities.app_invoke_entities import InvokeFrom, UserFrom
@@ -32,6 +33,7 @@ from graphon.nodes.llm import llm_utils
 from graphon.nodes.llm.entities import LLMNodeChatModelMessage
 from graphon.runtime import VariablePool
 from models import ToolFile, UploadFile
+from tests.helpers.unit.model_factories import make_upload_file
 
 # Test Data
 TEST_TENANT_ID = "test_tenant_id"
@@ -271,6 +273,7 @@ def test_build_from_remote_url(mock_http_head: MagicMock) -> None:
 
 
 def test_build_from_mappings_accepts_remote_url_with_upload_file_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two mappings of one upload must keep the URLs specific to their transfer methods."""
     monkeypatch.setattr(
         "factories.file_factory.builders.helpers.get_signed_file_url",
         lambda **_kwargs: "https://example.com/signed-upload-file",
@@ -281,13 +284,74 @@ def test_build_from_mappings_accepts_remote_url_with_upload_file_id(monkeypatch:
         "type": "image",
     }
 
-    files = build_from_mappings(mappings=[mapping], tenant_id=TEST_TENANT_ID)
+    files = build_from_mappings(mappings=[mapping, local_file_mapping()], tenant_id=TEST_TENANT_ID)
 
-    assert len(files) == 1
+    assert len(files) == 2
     assert files[0].transfer_method == FileTransferMethod.REMOTE_URL
     assert resolve_file_record_id(files[0].reference) == TEST_UPLOAD_FILE_ID
     assert files[0].storage_key == "test_key"
     assert files[0].remote_url == "https://example.com/signed-upload-file"
+    assert files[1].remote_url == TEST_REMOTE_URL
+
+
+def test_file_list_loads_each_table_once_and_preserves_input_order(
+    file_records: FileRecords, sqlite_engine: Engine
+) -> None:
+    """A mixed list must retain every occurrence while sharing reads across distinct saved files."""
+    second = str(uuid.uuid4())
+    file_records.session.add(make_upload_file(file_id=second, tenant_id=TEST_TENANT_ID, key="docs/second.txt"))
+    file_records.session.commit()
+    mappings = [
+        {"transfer_method": "datasource_file", "reference": build_file_reference(record_id=second)},
+        tool_file_mapping(),
+        {},
+        {**local_file_mapping(), "id": "first"},
+        {"transfer_method": "tool_file", "related_id": TEST_TOOL_FILE_ID},
+        {**local_file_mapping(), "id": "last"},
+    ]
+    statements = 0
+
+    def count_query(*_args: object) -> None:
+        nonlocal statements
+        statements += 1
+
+    event.listen(sqlite_engine, "before_cursor_execute", count_query)
+    try:
+        files = build_from_mappings(mappings=mappings, tenant_id=TEST_TENANT_ID, strict_type_validation=True)
+    finally:
+        event.remove(sqlite_engine, "before_cursor_execute", count_query)
+
+    assert [file.storage_key for file in files] == [
+        "docs/second.txt",
+        "tool_file.pdf",
+        "test_key",
+        "tool_file.pdf",
+        "test_key",
+    ]
+    assert (files[2].id, files[4].id) == ("first", "last")
+    assert files[1] is not files[3]
+    assert statements == 2
+
+
+def test_file_list_validates_each_occurrence_in_input_order() -> None:
+    """Duplicate IDs still require individual type checks and count toward the configured file limit."""
+    missing = {**tool_file_mapping(), "tool_file_id": str(uuid.uuid4())}
+    with pytest.raises(ValueError, match="Detected file type does not match"):
+        build_from_mappings(
+            mappings=[local_file_mapping(), local_file_mapping("video"), missing],
+            tenant_id=TEST_TENANT_ID,
+            strict_type_validation=True,
+        )
+
+    with pytest.raises(ValueError, match=f"ToolFile {missing['tool_file_id']} not found"):
+        build_from_mappings(mappings=[local_file_mapping(), missing], tenant_id=TEST_TENANT_ID)
+
+    with pytest.raises(ValueError, match="Number of files exceeds"):
+        build_from_mappings(
+            mappings=[local_file_mapping(), local_file_mapping()],
+            config=FileUploadConfig(number_limits=1),
+            tenant_id=TEST_TENANT_ID,
+        )
 
 
 def test_build_from_remote_url_prefers_filename_extension_over_mimetype() -> None:

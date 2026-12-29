@@ -8,15 +8,12 @@ import uuid
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal, NotRequired, TypedDict, assert_never, cast
 
-from sqlalchemy import select
-
 from core.app.file_access import FileAccessControllerProtocol
-from core.db.session_factory import session_factory
 from core.workflow.file_reference import build_file_reference
 from graphon.file import File, FileTransferMethod, FileType, FileUploadConfig, helpers, standardize_file_type
-from models import ToolFile, UploadFile
 
 from .common import resolve_mapping_file_id
+from .records import FileRecordLookup
 from .remote import get_remote_file_info
 from .validation import is_file_valid_with_config
 
@@ -77,6 +74,23 @@ def build_from_mapping(
     strict_type_validation: bool = False,
     access_controller: FileAccessControllerProtocol,
 ) -> File:
+    """Resolve one mapping with the caller's filters and raise on invalid input."""
+    return _build_file(
+        mapping=mapping,
+        records=FileRecordLookup(tenant_id=tenant_id, access_controller=access_controller),
+        config=config,
+        strict_type_validation=strict_type_validation,
+    )
+
+
+def _build_file(
+    *,
+    mapping: FileMappingInput,
+    records: FileRecordLookup,
+    config: FileUploadConfig | None,
+    strict_type_validation: bool,
+) -> File:
+    """Build a fresh graph value for this occurrence and validate it against the supplied config."""
     transfer_method_value = mapping.get("transfer_method")
     if not transfer_method_value:
         raise ValueError("transfer_method is required in file mapping")
@@ -86,34 +100,30 @@ def build_from_mapping(
         case FileTransferMethod.LOCAL_FILE:
             file = _build_from_local_file(
                 mapping=cast(LocalFileMapping, mapping),
-                tenant_id=tenant_id,
+                records=records,
                 transfer_method=transfer_method,
                 strict_type_validation=strict_type_validation,
-                access_controller=access_controller,
             )
         case FileTransferMethod.REMOTE_URL:
             file = _build_from_remote_url(
                 mapping=cast(RemoteUrlMapping, mapping),
-                tenant_id=tenant_id,
+                records=records,
                 transfer_method=transfer_method,
                 strict_type_validation=strict_type_validation,
-                access_controller=access_controller,
             )
         case FileTransferMethod.TOOL_FILE:
             file = _build_from_tool_file(
                 mapping=cast(ToolFileMapping, mapping),
-                tenant_id=tenant_id,
+                records=records,
                 transfer_method=transfer_method,
                 strict_type_validation=strict_type_validation,
-                access_controller=access_controller,
             )
         case FileTransferMethod.DATASOURCE_FILE:
             file = _build_from_datasource_file(
                 mapping=cast(DatasourceFileMapping, mapping),
-                tenant_id=tenant_id,
+                records=records,
                 transfer_method=transfer_method,
                 strict_type_validation=strict_type_validation,
-                access_controller=access_controller,
             )
         case _:
             assert_never(transfer_method)
@@ -137,16 +147,21 @@ def build_from_mappings(
     strict_type_validation: bool = False,
     access_controller: FileAccessControllerProtocol,
 ) -> Sequence[File]:
-    # TODO(QuantumGhost): Performance concern - each mapping triggers a separate database query.
-    # Implement batch processing to reduce database load when handling multiple files.
+    """Resolve a list for one tenant, preserving order and duplicates after placeholder filtering.
+
+    Each occurrence gets its own metadata and validation. Missing rows and invalid values
+    raise at the corresponding input position, before the aggregate limits are checked.
+    """
     valid_mappings = [mapping for mapping in mappings if _is_valid_mapping(mapping)]
+    records = FileRecordLookup(tenant_id=tenant_id, access_controller=access_controller)
+    if len(valid_mappings) > 1:
+        records.prefetch(valid_mappings)
     files = [
-        build_from_mapping(
+        _build_file(
             mapping=mapping,
-            tenant_id=tenant_id,
+            records=records,
             config=config,
             strict_type_validation=strict_type_validation,
-            access_controller=access_controller,
         )
         for mapping in valid_mappings
     ]
@@ -193,11 +208,11 @@ def _resolve_file_type(
 def _build_from_local_file(
     *,
     mapping: LocalFileMapping,
-    tenant_id: str,
+    records: FileRecordLookup,
     transfer_method: FileTransferMethod,
     strict_type_validation: bool = False,
-    access_controller: FileAccessControllerProtocol,
 ) -> File:
+    """Resolve a local upload and reject missing or invalid references."""
     upload_file_id = resolve_mapping_file_id(mapping, "upload_file_id")
     if not upload_file_id:
         raise ValueError("Invalid upload file id")
@@ -207,16 +222,54 @@ def _build_from_local_file(
     except ValueError as exc:
         raise ValueError("Invalid upload file id format") from exc
 
-    stmt = select(UploadFile).where(
-        UploadFile.id == upload_file_id,
-        UploadFile.tenant_id == tenant_id,
+    row = records.upload(upload_file_id)
+    if row is None:
+        raise ValueError("Invalid upload file")
+
+    detected_file_type = standardize_file_type(extension="." + row.extension, mime_type=row.mime_type)
+    file_type = _resolve_file_type(
+        detected_file_type=detected_file_type,
+        specified_type=mapping.get("type"),
+        strict_type_validation=strict_type_validation,
     )
-    with session_factory.create_session() as session:
-        row = session.scalar(access_controller.apply_upload_file_filters(stmt))
-        if row is None:
+
+    return File(
+        file_id=mapping.get("id"),
+        filename=row.name,
+        extension="." + row.extension,
+        mime_type=row.mime_type,
+        file_type=file_type,
+        transfer_method=transfer_method,
+        remote_url=row.source_url,
+        reference=build_file_reference(record_id=str(row.id)),
+        size=row.size,
+        storage_key=row.key,
+    )
+
+
+def _build_from_remote_url(
+    *,
+    mapping: RemoteUrlMapping,
+    records: FileRecordLookup,
+    transfer_method: FileTransferMethod,
+    strict_type_validation: bool = False,
+) -> File:
+    """Prefer a referenced upload, otherwise fetch metadata for the supplied URL."""
+    upload_file_id = resolve_mapping_file_id(mapping, "upload_file_id")
+    if upload_file_id:
+        try:
+            uuid.UUID(upload_file_id)
+        except ValueError as exc:
+            raise ValueError("Invalid upload file id format") from exc
+
+        upload_file = records.upload(upload_file_id)
+        if upload_file is None:
             raise ValueError("Invalid upload file")
 
-        detected_file_type = standardize_file_type(extension="." + row.extension, mime_type=row.mime_type)
+        detected_file_type = standardize_file_type(
+            extension="." + upload_file.extension,
+            mime_type=upload_file.mime_type,
+        )
         file_type = _resolve_file_type(
             detected_file_type=detected_file_type,
             specified_type=mapping.get("type"),
@@ -225,64 +278,16 @@ def _build_from_local_file(
 
         return File(
             file_id=mapping.get("id"),
-            filename=row.name,
-            extension="." + row.extension,
-            mime_type=row.mime_type,
+            filename=upload_file.name,
+            extension="." + upload_file.extension,
+            mime_type=upload_file.mime_type,
             file_type=file_type,
             transfer_method=transfer_method,
-            remote_url=row.source_url,
-            reference=build_file_reference(record_id=str(row.id)),
-            size=row.size,
-            storage_key=row.key,
+            remote_url=helpers.get_signed_file_url(upload_file_id=str(upload_file_id)),
+            reference=build_file_reference(record_id=str(upload_file.id)),
+            size=upload_file.size,
+            storage_key=upload_file.key,
         )
-
-
-def _build_from_remote_url(
-    *,
-    mapping: RemoteUrlMapping,
-    tenant_id: str,
-    transfer_method: FileTransferMethod,
-    strict_type_validation: bool = False,
-    access_controller: FileAccessControllerProtocol,
-) -> File:
-    upload_file_id = resolve_mapping_file_id(mapping, "upload_file_id")
-    if upload_file_id:
-        try:
-            uuid.UUID(upload_file_id)
-        except ValueError as exc:
-            raise ValueError("Invalid upload file id format") from exc
-
-        stmt = select(UploadFile).where(
-            UploadFile.id == upload_file_id,
-            UploadFile.tenant_id == tenant_id,
-        )
-        with session_factory.create_session() as session:
-            upload_file = session.scalar(access_controller.apply_upload_file_filters(stmt))
-            if upload_file is None:
-                raise ValueError("Invalid upload file")
-
-            detected_file_type = standardize_file_type(
-                extension="." + upload_file.extension,
-                mime_type=upload_file.mime_type,
-            )
-            file_type = _resolve_file_type(
-                detected_file_type=detected_file_type,
-                specified_type=mapping.get("type"),
-                strict_type_validation=strict_type_validation,
-            )
-
-            return File(
-                file_id=mapping.get("id"),
-                filename=upload_file.name,
-                extension="." + upload_file.extension,
-                mime_type=upload_file.mime_type,
-                file_type=file_type,
-                transfer_method=transfer_method,
-                remote_url=helpers.get_signed_file_url(upload_file_id=str(upload_file_id)),
-                reference=build_file_reference(record_id=str(upload_file.id)),
-                size=upload_file.size,
-                storage_key=upload_file.key,
-            )
 
     url = mapping.get("url") or mapping.get("remote_url")
     if not url:
@@ -312,93 +317,83 @@ def _build_from_remote_url(
 def _build_from_tool_file(
     *,
     mapping: ToolFileMapping,
-    tenant_id: str,
+    records: FileRecordLookup,
     transfer_method: FileTransferMethod,
     strict_type_validation: bool = False,
-    access_controller: FileAccessControllerProtocol,
 ) -> File:
+    """Resolve a tool result and fail if its saved file is unavailable."""
     tool_file_id = resolve_mapping_file_id(mapping, "tool_file_id")
     if not tool_file_id:
         raise ValueError(f"ToolFile {tool_file_id} not found")
 
-    stmt = select(ToolFile).where(
-        ToolFile.id == tool_file_id,
-        ToolFile.tenant_id == tenant_id,
+    tool_file = records.tool(tool_file_id)
+    if tool_file is None:
+        raise ValueError(f"ToolFile {tool_file_id} not found")
+
+    extension = (
+        os.path.splitext(tool_file.name)[1].lower()
+        or mimetypes.guess_extension(tool_file.mimetype)
+        or os.path.splitext(tool_file.file_key)[1].lower()
+        or ".bin"
     )
-    with session_factory.create_session() as session:
-        tool_file = session.scalar(access_controller.apply_tool_file_filters(stmt))
-        if tool_file is None:
-            raise ValueError(f"ToolFile {tool_file_id} not found")
+    detected_file_type = standardize_file_type(extension=extension, mime_type=tool_file.mimetype)
+    file_type = _resolve_file_type(
+        detected_file_type=detected_file_type,
+        specified_type=mapping.get("type"),
+        strict_type_validation=strict_type_validation,
+    )
 
-        extension = (
-            os.path.splitext(tool_file.name)[1].lower()
-            or mimetypes.guess_extension(tool_file.mimetype)
-            or os.path.splitext(tool_file.file_key)[1].lower()
-            or ".bin"
-        )
-        detected_file_type = standardize_file_type(extension=extension, mime_type=tool_file.mimetype)
-        file_type = _resolve_file_type(
-            detected_file_type=detected_file_type,
-            specified_type=mapping.get("type"),
-            strict_type_validation=strict_type_validation,
-        )
-
-        return File(
-            file_id=mapping.get("id"),
-            filename=tool_file.name,
-            file_type=file_type,
-            transfer_method=transfer_method,
-            remote_url=tool_file.original_url,
-            reference=build_file_reference(record_id=str(tool_file.id)),
-            extension=extension,
-            mime_type=tool_file.mimetype,
-            size=tool_file.size,
-            storage_key=tool_file.file_key,
-        )
+    return File(
+        file_id=mapping.get("id"),
+        filename=tool_file.name,
+        file_type=file_type,
+        transfer_method=transfer_method,
+        remote_url=tool_file.original_url,
+        reference=build_file_reference(record_id=str(tool_file.id)),
+        extension=extension,
+        mime_type=tool_file.mimetype,
+        size=tool_file.size,
+        storage_key=tool_file.file_key,
+    )
 
 
 def _build_from_datasource_file(
     *,
     mapping: DatasourceFileMapping,
-    tenant_id: str,
+    records: FileRecordLookup,
     transfer_method: FileTransferMethod,
     strict_type_validation: bool = False,
-    access_controller: FileAccessControllerProtocol,
 ) -> File:
+    """Resolve a data source upload using its storage extension or fail for a missing row."""
     datasource_file_id = resolve_mapping_file_id(mapping, "datasource_file_id")
     if not datasource_file_id:
         raise ValueError(f"DatasourceFile {datasource_file_id} not found")
 
-    stmt = select(UploadFile).where(
-        UploadFile.id == datasource_file_id,
-        UploadFile.tenant_id == tenant_id,
+    datasource_file = records.upload(datasource_file_id)
+    if datasource_file is None:
+        raise ValueError(f"DatasourceFile {mapping.get('datasource_file_id')} not found")
+
+    extension = "." + datasource_file.key.split(".")[-1] if "." in datasource_file.key else ".bin"
+    detected_file_type = standardize_file_type(extension=extension, mime_type=datasource_file.mime_type)
+    file_type = _resolve_file_type(
+        detected_file_type=detected_file_type,
+        specified_type=mapping.get("type"),
+        strict_type_validation=strict_type_validation,
     )
-    with session_factory.create_session() as session:
-        datasource_file = session.scalar(access_controller.apply_upload_file_filters(stmt))
-        if datasource_file is None:
-            raise ValueError(f"DatasourceFile {mapping.get('datasource_file_id')} not found")
 
-        extension = "." + datasource_file.key.split(".")[-1] if "." in datasource_file.key else ".bin"
-        detected_file_type = standardize_file_type(extension=extension, mime_type=datasource_file.mime_type)
-        file_type = _resolve_file_type(
-            detected_file_type=detected_file_type,
-            specified_type=mapping.get("type"),
-            strict_type_validation=strict_type_validation,
-        )
-
-        return File(
-            file_id=mapping.get("datasource_file_id"),
-            filename=datasource_file.name,
-            file_type=file_type,
-            transfer_method=transfer_method,
-            remote_url=datasource_file.source_url,
-            reference=build_file_reference(record_id=str(datasource_file.id)),
-            extension=extension,
-            mime_type=datasource_file.mime_type,
-            size=datasource_file.size,
-            storage_key=datasource_file.key,
-            url=datasource_file.source_url,
-        )
+    return File(
+        file_id=mapping.get("datasource_file_id"),
+        filename=datasource_file.name,
+        file_type=file_type,
+        transfer_method=transfer_method,
+        remote_url=datasource_file.source_url,
+        reference=build_file_reference(record_id=str(datasource_file.id)),
+        extension=extension,
+        mime_type=datasource_file.mime_type,
+        size=datasource_file.size,
+        storage_key=datasource_file.key,
+        url=datasource_file.source_url,
+    )
 
 
 def _is_valid_mapping(mapping: Mapping[str, Any]) -> bool:
