@@ -75,18 +75,24 @@ class RerankModelRunner(BaseRerankRunner):
         top_n: int | None = None,
         query_type: QueryType = QueryType.TEXT_QUERY,
     ) -> list[Document]:
-        """
-        Run rerank model
-        :param query: search query
-        :param documents: documents for reranking
-        :param score_threshold: score threshold
-        :param top_n: top n
-        :return:
+        """Rank candidates for a text query or an image file ID without mutating them.
+
+        A text-only model cannot rescore an image query. Preserve candidate order
+        and apply the deferred hybrid search cutoff to vector scores in that case.
+        A missing cutoff or the retrieval service's disabled value of zero keeps
+        all candidates. Model-backed paths use the returned scores and top N.
+        Model errors propagate to the caller.
         """
         is_support_vision = self._check_model_support_vision()
         if not is_support_vision:
             if query_type == QueryType.TEXT_QUERY:
                 rerank_result, unique_documents = self.fetch_text_rerank(query, documents, score_threshold, top_n)
+            elif score_threshold:
+                return [
+                    document
+                    for document in documents
+                    if (score := document.metadata.get("score")) is not None and score >= score_threshold
+                ]
             else:
                 return documents
         else:

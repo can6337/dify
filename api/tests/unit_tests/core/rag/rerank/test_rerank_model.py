@@ -183,16 +183,38 @@ class TestRerankModelRunnerMultimodal:
     def _enable_vision(self, mock_model_instance: MagicMock) -> None:
         mock_model_instance.get_model_schema.return_value.features = [ModelFeature.VISION]
 
-    def test_image_query_without_vision_support_returns_original_documents(
-        self, rerank_runner: RerankModelRunner, mock_model_instance: MagicMock
+    @pytest.mark.parametrize(
+        ("threshold", "expected_ids"),
+        [
+            pytest.param(None, ["weak", "exact", "unscored", "best"], id="no-cutoff"),
+            pytest.param(0.0, ["weak", "exact", "unscored", "best"], id="disabled-cutoff"),
+            pytest.param(0.7, ["exact", "best"], id="inclusive-cutoff"),
+            pytest.param(0.94, [], id="no-matches"),
+        ],
+    )
+    def test_image_query_without_vision_support_uses_vector_scores(
+        self,
+        rerank_runner: RerankModelRunner,
+        mock_model_instance: MagicMock,
+        threshold: float | None,
+        expected_ids: list[str],
     ) -> None:
+        """Image queries keep qualifying candidates in input order without invoking a text-only model."""
         mock_model_instance.get_model_schema.return_value.features = []
-        documents = [_document("doc", doc_id="doc1")]
+        documents = [
+            _document("note", doc_id="weak", score=0.25),
+            _document("diagram", doc_id="exact", doc_type=DocType.IMAGE, score=0.7),
+            _document("unscored", doc_id="unscored"),
+            _document("guide", doc_id="best", score=0.93),
+        ]
 
-        result = rerank_runner.run(QUERY_FILE_ID, documents, query_type=QueryType.IMAGE_QUERY)
+        result = rerank_runner.run(
+            QUERY_FILE_ID, documents, query_type=QueryType.IMAGE_QUERY, score_threshold=threshold
+        )
 
-        assert result == documents
+        assert [document.metadata["doc_id"] for document in result] == expected_ids
         mock_model_instance.invoke_rerank.assert_not_called()
+        mock_model_instance.invoke_multimodal_rerank.assert_not_called()
 
     @pytest.mark.parametrize("include_text", [False, True])
     def test_vision_model_ranks_authorized_images_for_text_queries(
