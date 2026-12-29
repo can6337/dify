@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import json
 from collections.abc import Callable, Iterator
 from decimal import Decimal
 from typing import Any
@@ -27,6 +28,7 @@ from core.tools.entities.common_entities import I18nObject
 from core.tools.entities.tool_entities import ToolEntity, ToolIdentity, ToolInvokeMessage, ToolProviderType
 from core.tools.errors import ToolInvokeError
 from core.tools.mcp_tool.tool import MCPTool
+from core.tools.tool_engine import ToolEngine
 from enums import DeploymentEdition
 from graphon.model_runtime.entities.llm_entities import LLMUsage
 from services.tools.tools_transform_service import ToolTransformService
@@ -100,6 +102,53 @@ def _build_forwarding_tool(*, mode: IdentityMode = IdentityMode.IDP_TOKEN) -> MC
 
 
 class TestMcpToolCases:
+    # spec: mcp-client/mcp-resource-links-survive-tool-invocation
+    @staticmethod
+    def test_resource_link_only_reaches_the_agent_observation(sqlite_session: Session) -> None:
+        """A link can be the entire result of a tool without an output schema."""
+        tool = _build_mcp_tool(with_output_schema=False)
+        link = {
+            "type": "resource_link",
+            "uri": "https://example.com/report.txt",
+            "name": "report",
+            "title": "Quarterly report",
+            "description": "Generated report",
+            "mimeType": "text/plain",
+            "size": 0,
+            "annotations": {"audience": ["assistant"], "priority": 0.5},
+            "_meta": {"example.com/version": 2},
+        }
+        result = CallToolResult.model_validate({"content": [link]})
+        with patch.object(tool, "invoke_remote_mcp_tool", autospec=True, return_value=result):
+            messages = list(tool.invoke(session=sqlite_session, user_id="user-1", tool_parameters={}))
+
+        assert json.loads(ToolEngine.tool_response_to_str(messages)) == link
+
+    # spec: mcp-client/mcp-resource-links-survive-tool-invocation
+    @staticmethod
+    def test_resource_links_coexist_with_text_and_schema_outputs(sqlite_session: Session) -> None:
+        """Preserve separate links, including non-HTTP resources and absent optional fields."""
+        tool = _build_mcp_tool()
+        first = {"type": "resource_link", "uri": "reports://weekly/summary", "name": "summary"}
+        second = {"type": "resource_link", "uri": "reports://weekly/details", "name": "details"}
+        result = CallToolResult.model_validate(
+            {
+                "content": [first, {"type": "text", "text": "Two reports"}, second],
+                "structuredContent": {"count": 2},
+            }
+        )
+        with patch.object(tool, "invoke_remote_mcp_tool", autospec=True, return_value=result):
+            messages = list(tool.invoke(session=sqlite_session, user_id="user-1", tool_parameters={}))
+
+        summary, text, details, count = messages
+        assert isinstance(summary.message, ToolInvokeMessage.JsonMessage)
+        assert summary.message.json_object == first
+        assert _text_message(text).text == "Two reports"
+        assert isinstance(details.message, ToolInvokeMessage.JsonMessage)
+        assert details.message.json_object == second
+        assert _variable_message(count).variable_name == "count"
+        assert _variable_message(count).variable_value == 2
+
     @staticmethod
     def test_mcp_tool_provider_type_and_fork_runtime() -> None:
         tool = _build_mcp_tool()

@@ -68,7 +68,7 @@ On an HTTP or JSON-RPC `401` authentication failure, explicit authorization or r
 
 ### Requirement: Convert MCP schemas, forward Enterprise identity, and map outputs
 
-MCP parameters SHALL convert object JSON Schemas up to depth 10 (preserving raw schema constraints for `object`, `array`, and multi-type unions whose values bypass single-type casting) and omit `null` or whitespace-only arguments. Enterprise identity forwarding SHALL fail closed without user context and otherwise inject `X-Dify-SSO-Token`. Execution SHALL extract `_meta` usage, parse JSON-shaped `TextContent`, decode media/embedded resources, and map `structuredContent`.
+MCP parameters SHALL convert object JSON Schemas up to depth 10 (preserving raw schema constraints for `object`, `array`, and multi-type unions whose values bypass single-type casting) and omit `null` or whitespace-only arguments. Enterprise identity forwarding SHALL fail closed without user context and otherwise inject `X-Dify-SSO-Token`. Execution SHALL extract `_meta` usage, parse JSON-shaped `TextContent`, decode media/embedded resources, and map resource links and `structuredContent`.
 
 #### Scenario: EE - Enterprise identity forwarding fails closed without user context
 
@@ -82,3 +82,10 @@ MCP parameters SHALL convert object JSON Schemas up to depth 10 (preserving raw 
 - **GIVEN** an MCP tool returning `TextContent` containing `'{"status":"ok"}'` and `structuredContent` `{"count": 3}`
 - **WHEN** the tool has an output schema defined
 - **THEN** the `TextContent` emits a structured JSON output and `structuredContent` emits a variable output for `count`
+
+#### Scenario: MCP resource links survive tool invocation
+
+- **GIVEN** an MCP tool returning one or more `resource_link` content blocks
+- **WHEN** Dify maps the result to tool outputs
+- **THEN** each link produces a JSON object with its URI, name and supplied metadata without fetching the resource
+- **AND** a link alone produces a nonempty tool observation, while accompanying text and structured outputs remain available

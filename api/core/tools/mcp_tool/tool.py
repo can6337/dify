@@ -19,6 +19,7 @@ from core.mcp.types import (
     CallToolResult,
     EmbeddedResource,
     ImageContent,
+    ResourceLink,
     TextContent,
     TextResourceContents,
 )
@@ -93,6 +94,10 @@ class MCPTool(Tool):
         app_id: str | None = None,
         message_id: str | None = None,
     ) -> Generator[ToolInvokeMessage]:
+        """Map a provider result to Dify messages, preserving the order of content blocks.
+
+        Resource links are references and require no second request. Provider errors propagate to the caller.
+        """
         result = self.invoke_remote_mcp_tool(tool_parameters, user_id=user_id, app_id=app_id)
 
         # Extract usage metadata from MCP protocol's _meta field
@@ -107,6 +112,8 @@ class MCPTool(Tool):
                     yield self.create_blob_message(
                         blob=base64.b64decode(content.data), meta={"mime_type": content.mimeType}
                     )
+                case ResourceLink():
+                    yield self.create_json_message(content.model_dump(mode="json", by_alias=True, exclude_none=True))
                 case EmbeddedResource():
                     resource = content.resource
                     match resource:
