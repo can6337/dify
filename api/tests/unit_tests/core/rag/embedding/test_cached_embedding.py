@@ -272,6 +272,23 @@ class TestEmbedDocuments:
             _text_key(text): vector for text, vector in zip(texts, vectors, strict=True)
         }
 
+    # spec: classic-knowledge-bases/embedding-results-do-not-match-the-inputs
+    def test_misaligned_text_batch_preserves_only_existing_cache_hits(
+        self, sqlite_session: Session, model_instance: Mock
+    ) -> None:
+        _save_row(sqlite_session, _text_key("cached"), [0.0, 1.0])
+        texts = ["alpha", "cached", "beta", "gamma"]
+        cache = CacheEmbedding(model_instance)
+
+        for count in (0, 2, 4):
+            model_instance.invoke_text_embedding.side_effect = [_result(*([[4.0, 3.0]] * count))]
+            with pytest.raises(ValueError, match=f"Expected 3 embeddings, received {count}"):
+                cache.embed_documents(texts)
+            assert _saved_rows(sqlite_session) == {_text_key("cached"): [0.0, 1.0]}
+
+        _serve_texts(model_instance, {"alpha": [3.0, 4.0], "beta": [1.0, 0.0], "gamma": [4.0, 3.0]})
+        assert cache.embed_documents(texts) == [[0.6, 0.8], [0.0, 1.0], [1.0, 0.0], [0.8, 0.6]]
+
     @pytest.mark.parametrize(
         "provider_error",
         [InvokeConnectionError("offline"), InvokeRateLimitError("limited"), InvokeAuthorizationError("denied")],
@@ -469,6 +486,19 @@ class TestEmbedMultimodalDocuments:
         assert _saved_rows(sqlite_session) == {
             _file_key(document["file_id"]): vector for document, vector in zip(documents, vectors, strict=True)
         }
+
+    # spec: classic-knowledge-bases/embedding-results-do-not-match-the-inputs
+    def test_misaligned_file_batch_leaves_earlier_batches_uncached(
+        self, sqlite_session: Session, model_instance: Mock
+    ) -> None:
+        documents = [{"file_id": f"file-{index}"} for index in range(12)]
+        first_batch = _result(*([[3.0, 4.0]] * 10))
+
+        for count in (0, 1, 3):
+            model_instance.invoke_multimodal_embedding.side_effect = [first_batch, _result(*([[4.0, 3.0]] * count))]
+            with pytest.raises(ValueError, match=f"Expected 2 embeddings, received {count}"):
+                CacheEmbedding(model_instance).embed_multimodal_documents(documents)
+            assert _saved_rows(sqlite_session) == {}
 
     def test_provider_error_is_propagated_and_caches_nothing(
         self, sqlite_session: Session, sqlite_engine: Engine, model_instance: Mock

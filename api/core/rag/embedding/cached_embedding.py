@@ -72,9 +72,19 @@ class CacheEmbedding(Embeddings):
         )
         return [float(x) for x in decoded_embedding]
 
+    @staticmethod
+    def _validate_embedding_count(*, expected: int, received: int) -> None:
+        """Reject a provider batch whose vectors cannot be paired with its inputs by position."""
+        if received != expected:
+            raise ValueError(f"Expected {expected} embeddings, received {received}")
+
     @override
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
-        """Embed search docs in batches of 10."""
+        """Embed texts in input order, batching cache misses up to the model's limit.
+
+        Each batch must return one vector per input. A count mismatch raises
+        ValueError before any new embeddings from this call are cached.
+        """
         # use doc embedding cache or store if not exists
         text_embeddings: list[Any] = [None for _ in range(len(texts))]
         embedding_queue_indices = []
@@ -115,13 +125,16 @@ class CacheEmbedding(Embeddings):
                         embedding_result = self._model_instance.invoke_text_embedding(
                             texts=batch_texts, input_type=EmbeddingInputType.DOCUMENT
                         )
+                        self._validate_embedding_count(
+                            expected=len(batch_texts), received=len(embedding_result.embeddings)
+                        )
 
                     # Each vector belongs to a specific text. A vector that cannot be used
                     # is dropped where it was produced, so collecting the usable vectors in a
                     # separate list and zipping that list with the indices afterwards would
                     # pair every later text with its neighbour's vector.
                     batch_indices = embedding_queue_indices[i : i + len(batch_texts)]
-                    for queue_index, vector in zip(batch_indices, embedding_result.embeddings, strict=False):
+                    for queue_index, vector in zip(batch_indices, embedding_result.embeddings, strict=True):
                         try:
                             # FIXME: type ignore for numpy here
                             normalized_embedding = (vector / np.linalg.norm(vector)).tolist()  # type: ignore
@@ -161,7 +174,11 @@ class CacheEmbedding(Embeddings):
 
     @override
     def embed_multimodal_documents(self, multimodel_documents: list[dict[str, Any]]) -> list[list[float]]:
-        """Embed file documents."""
+        """Embed files in input order, reusing cached vectors by file ID.
+
+        Each batch must return one vector per file. A count mismatch raises
+        ValueError before any new embeddings from this call are cached.
+        """
         # use doc embedding cache or store if not exists
         multimodel_embeddings: list[Any] = [None for _ in range(len(multimodel_documents))]
         embedding_queue_indices = []
@@ -203,12 +220,15 @@ class CacheEmbedding(Embeddings):
                             multimodel_documents=batch_multimodel_documents,
                             input_type=EmbeddingInputType.DOCUMENT,
                         )
+                        self._validate_embedding_count(
+                            expected=len(batch_multimodel_documents), received=len(embedding_result.embeddings)
+                        )
 
                     # Each vector belongs to a specific file. A vector that cannot be used is
                     # dropped where it was produced; collecting the usable vectors separately
                     # and zipping them with the indices afterwards would shift every later file.
                     batch_indices = embedding_queue_indices[i : i + len(batch_multimodel_documents)]
-                    for queue_index, vector in zip(batch_indices, embedding_result.embeddings, strict=False):
+                    for queue_index, vector in zip(batch_indices, embedding_result.embeddings, strict=True):
                         try:
                             # FIXME: type ignore for numpy here
                             normalized_embedding = (vector / np.linalg.norm(vector)).tolist()  # type: ignore

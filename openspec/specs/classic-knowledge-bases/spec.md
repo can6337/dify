@@ -81,6 +81,13 @@ An estimate SHALL preview the proposed import without adding documents. An accep
 - **THEN** the status view distinguishes the completed document from the failed one and includes failure details
 - **AND** only enabled, successfully indexed content is eligible for retrieval
 
+#### Scenario: Embedding results do not match the inputs
+
+- **GIVEN** high-quality indexing needs embeddings for several passages or attachments
+- **WHEN** the model returns fewer or more vectors than requested
+- **THEN** indexing reports a failure before assigning those vectors to content
+- **AND** a retry can reuse earlier valid embeddings and requests fresh results for the affected content
+
 #### Scenario: Pause and resume
 
 - **GIVEN** a document is indexing
