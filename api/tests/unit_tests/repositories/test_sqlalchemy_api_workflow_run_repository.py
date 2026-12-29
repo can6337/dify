@@ -22,6 +22,7 @@ from models.human_input import HumanInputForm, HumanInputFormRecipient, Recipien
 from models.workflow import WorkflowPause, WorkflowPauseReason, WorkflowRun
 from models.workflow import WorkflowType as ModelWorkflowType
 from repositories.api_workflow_run_repository import AppWorkflowRunStats
+from repositories.entities.workflow_pause import WorkflowPauseEntity
 from repositories.sqlalchemy_api_workflow_run_repository import (
     DifyAPISQLAlchemyWorkflowRunRepository,
     WorkflowRunMessageRef,
@@ -457,6 +458,47 @@ def test_get_pause_record_returns_run_bound_checkpoint(
     assert result.pause.get_state() == b"checkpoint"
 
 
+def test_retiring_a_workflow_pause_removes_only_its_reasons(
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_session_factory: sessionmaker[Session],
+    workflow_run: WorkflowRun,
+) -> None:
+    repository = DifyAPISQLAlchemyWorkflowRunRepository(sqlite_session_factory)
+    storage = _PauseStateStorage({})
+    monkeypatch.setattr("repositories.sqlalchemy_api_workflow_run_repository.storage", storage)
+    other = _workflow_run(run_id="other", tenant_id=workflow_run.tenant_id, status=WorkflowExecutionStatus.RUNNING)
+    with sqlite_session_factory.begin() as session:
+        session.add(other)
+
+    def pause(run_id: str, *nodes: str) -> WorkflowPauseEntity:
+        reasons = [
+            HumanInputRequired(
+                form_id=f"form-{node}", form_content="Approve", inputs=[], actions=[], node_id=node, node_title=node
+            )
+            for node in nodes
+        ]
+        return repository.create_workflow_pause(run_id, "account-1", "{}", reasons)
+
+    def stored_reasons() -> set[tuple[str, str]]:
+        with sqlite_session_factory() as session:
+            return set(session.execute(select(WorkflowPauseReason.pause_id, WorkflowPauseReason.node_id)).tuples())
+
+    sibling = pause("other", "unrelated")
+    first = pause(workflow_run.id, "one", "two")
+    repository.resume_workflow_pause(workflow_run.id, first)
+    second = pause(workflow_run.id, "two")
+    assert stored_reasons() == {(sibling.id, "unrelated"), (second.id, "two")}
+
+    repository.resume_workflow_pause(workflow_run.id, second)
+    repository.delete_workflow_pause(second)
+    assert stored_reasons() == {(sibling.id, "unrelated")}
+
+    last = pause(workflow_run.id, "three")
+    repository.resume_workflow_pause(workflow_run.id, last)
+    assert repository.prune_pauses(expiration=datetime.min, resumption_expiration=datetime.max) == [last.id]
+    assert stored_reasons() == {(sibling.id, "unrelated")}
+
+
 def test_delete_workflow_pause_deletes_record_when_state_object_delete_fails(
     caplog: pytest.LogCaptureFixture,
     sqlite_session: Session,
@@ -468,8 +510,10 @@ def test_delete_workflow_pause_deletes_record_when_state_object_delete_fails(
         state_object_key="workflow-state.json",
     )
     pause_model.id = "pause-1"
-    sqlite_session.add(pause_model)
+    reason = WorkflowPauseReason(pause_id=pause_model.id, type_=PauseReasonType.HITL_REQUIRED, form_id="form-1")
+    sqlite_session.add_all([pause_model, reason])
     sqlite_session.commit()
+    reason_id = reason.id
     pause_entity = _PrivateWorkflowPauseEntity(pause_model=pause_model)
     repository = DifyAPISQLAlchemyWorkflowRunRepository(sqlite_session_factory)
 
@@ -485,6 +529,7 @@ def test_delete_workflow_pause_deletes_record_when_state_object_delete_fails(
     delete_state_object.assert_called_once_with(pause_model.state_object_key)
     sqlite_session.expire_all()
     assert sqlite_session.get(WorkflowPause, "pause-1") is None
+    assert sqlite_session.get(WorkflowPauseReason, reason_id) is None
     assert "workflow_run_id=run-1" in caplog.text
     assert "object_key=workflow-state.json" in caplog.text
     assert caplog.records[-1].exc_info is not None
@@ -619,7 +664,8 @@ def test_delete_pause_keeps_blob_when_commit_rolls_back(
         state_object_key="pause-state",
     )
     pause_model.id = "pause-1"
-    sqlite_session.add(pause_model)
+    reason = WorkflowPauseReason(pause_id=pause_model.id, type_=PauseReasonType.HITL_REQUIRED, form_id="form-1")
+    sqlite_session.add_all([pause_model, reason])
     sqlite_session.commit()
     pause_entity = _PrivateWorkflowPauseEntity(pause_model=pause_model)
     pause_storage = _PauseStateStorage({"pause-state": b"state"})
@@ -642,6 +688,7 @@ def test_delete_pause_keeps_blob_when_commit_rolls_back(
 
     with sqlite_session_factory() as verifier:
         assert verifier.get(WorkflowPause, pause_model.id) is not None
+        assert verifier.get(WorkflowPauseReason, reason.id) is not None
     assert pause_storage.objects == {"pause-state": b"state"}
     assert pause_storage.deleted_keys == []
 

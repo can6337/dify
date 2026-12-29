@@ -1626,8 +1626,7 @@ class DifyAPISQLAlchemyWorkflowRunRepository(APIWorkflowRunRepository):
                 node.elapsed_time = max((finished_at - node.created_at).total_seconds(), 0.0)
             state_object_key = pause.state_object_key if pause is not None else None
             if pause is not None:
-                session.execute(delete(WorkflowPauseReason).where(WorkflowPauseReason.pause_id == pause.id))
-                session.delete(pause)
+                self._stage_pause_model_deletion(session, pause)
 
         # Storage is external I/O; a cleanup failure must not undo cancellation.
         if state_object_key is not None:
@@ -1798,8 +1797,14 @@ class DifyAPISQLAlchemyWorkflowRunRepository(APIWorkflowRunRepository):
 
     @staticmethod
     def _stage_pause_model_deletion(session: Session, pause_model: WorkflowPause) -> None:
+        """Remove the checkpoint and its legacy reasons in the caller's transaction.
+
+        Reasons have no cascading foreign key. Scope the deletion to this pause
+        because a run can pause again with some of the same pending forms.
+        """
+        session.execute(delete(WorkflowPauseReason).where(WorkflowPauseReason.pause_id == pause_model.id))
         session.delete(pause_model)
-        logger.info("Deleted workflow pause %s for workflow run %s", pause_model.id, pause_model.workflow_run_id)
+        logger.info("Staged deletion of workflow pause %s for run %s", pause_model.id, pause_model.workflow_run_id)
 
     @override
     def prune_pauses(
@@ -1864,7 +1869,7 @@ class DifyAPISQLAlchemyWorkflowRunRepository(APIWorkflowRunRepository):
                         pause.state_object_key,
                     )
                     continue
-                session.delete(pause)
+                self._stage_pause_model_deletion(session, pause)
                 pruned_record_ids.append(pause.id)
                 logger.info(
                     "workflow pause records deleted, id=%s, resumed_at=%s",
