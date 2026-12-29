@@ -89,6 +89,30 @@ class SQLAlchemySegmentRepository:
     def __init__(self, *, session_factory: sessionmaker[Session]) -> None:
         self._session_factory = session_factory
 
+    def iter_description_text(self, ref: DatasetRef) -> Generator[str]:
+        """Yield searchable text in document order, releasing the session before each page reaches the LLM."""
+        page_size = 100
+        ordering = (DocumentSegment.document_id, DocumentSegment.position, DocumentSegment.id)
+        query = (
+            retrieved_segment_statement(tenant_id=ref.tenant_id, dataset_ids=[ref.dataset_id])
+            .where(Dataset.provider == "vendor")
+            .with_only_columns(*ordering, DocumentSegment.content, DocumentSegment.answer)
+            .order_by(*ordering)
+            .limit(page_size)
+        )
+        page = query
+        while True:
+            with self._session_factory() as session:
+                rows = session.execute(page).all()
+            for row in rows:
+                text = f"{row.content}\n{row.answer}" if row.answer else row.content
+                if text.strip():
+                    yield text
+            if len(rows) < page_size:
+                return
+            last = rows[-1]
+            page = query.where(tuple_(*ordering) > (last.document_id, last.position, last.id))
+
     def get_retrieval_snapshot(
         self,
         ref: DatasetRef,

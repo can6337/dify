@@ -366,6 +366,11 @@ export type DocumentStatusListResponse = {
   data: Array<DocumentStatusResponse>
 }
 
+export type DatasetDescriptionEventResponse =
+  | DatasetDescriptionProgress
+  | DatasetDescriptionResult
+  | DatasetDescriptionFailure
+
 export type DocumentWithSegmentsListResponse = {
   data: Array<DocumentWithSegmentsResponse>
   has_more: boolean
@@ -1038,6 +1043,21 @@ export type Rule = {
   subchunk_segmentation?: Segmentation | null
 }
 
+export type DatasetDescriptionProgress = {
+  completed: number
+  event: 'progress'
+}
+
+export type DatasetDescriptionResult = {
+  description: string
+  event: 'result'
+}
+
+export type DatasetDescriptionFailure = {
+  event: 'error'
+  reason: DescriptionFailureReason
+}
+
 export type DocumentWithSegmentsResponse = {
   archived?: boolean | null
   completed_segments?: number | null
@@ -1353,6 +1373,8 @@ export type Segmentation = {
   max_tokens: number
   separator?: string
 }
+
+export type DescriptionFailureReason = 'empty' | 'failed' | 'model_unavailable'
 
 export type MetadataDetail = {
   id: string
@@ -2339,6 +2361,30 @@ export type GetDatasetsByDatasetIdBatchByBatchIndexingStatusResponses = {
 
 export type GetDatasetsByDatasetIdBatchByBatchIndexingStatusResponse =
   GetDatasetsByDatasetIdBatchByBatchIndexingStatusResponses[keyof GetDatasetsByDatasetIdBatchByBatchIndexingStatusResponses]
+
+export type PostDatasetsByDatasetIdDescriptionDraftData = {
+  body?: never
+  path: {
+    dataset_id: string
+  }
+  query?: never
+  url: '/datasets/{dataset_id}/description-draft'
+}
+
+export type PostDatasetsByDatasetIdDescriptionDraftErrors = {
+  404: unknown
+  default: ErrorResponse
+}
+
+export type PostDatasetsByDatasetIdDescriptionDraftError =
+  PostDatasetsByDatasetIdDescriptionDraftErrors[keyof PostDatasetsByDatasetIdDescriptionDraftErrors]
+
+export type PostDatasetsByDatasetIdDescriptionDraftResponses = {
+  200: DatasetDescriptionEventResponse
+}
+
+export type PostDatasetsByDatasetIdDescriptionDraftResponse =
+  PostDatasetsByDatasetIdDescriptionDraftResponses[keyof PostDatasetsByDatasetIdDescriptionDraftResponses]
 
 export type DeleteDatasetsByDatasetIdDocumentsData = {
   body?: never

@@ -862,6 +862,22 @@ export const zProcessRuleLimitsResponse = z.object({
  */
 export const zProcessRuleMode = z.enum(['automatic', 'custom', 'hierarchical'])
 
+/**
+ * DatasetDescriptionProgress
+ */
+export const zDatasetDescriptionProgress = z.object({
+  completed: z.int(),
+  event: z.literal('progress'),
+})
+
+/**
+ * DatasetDescriptionResult
+ */
+export const zDatasetDescriptionResult = z.object({
+  description: z.string(),
+  event: z.literal('result'),
+})
+
 export const zJsonValue = z.unknown()
 
 /**
@@ -1195,6 +1211,30 @@ export const zSegmentation = z.object({
   max_tokens: z.int(),
   separator: z.string().optional().default('\n'),
 })
+
+/**
+ * DescriptionFailureReason
+ */
+export const zDescriptionFailureReason = z.enum(['empty', 'failed', 'model_unavailable'])
+
+/**
+ * DatasetDescriptionFailure
+ */
+export const zDatasetDescriptionFailure = z.object({
+  event: z.literal('error'),
+  reason: zDescriptionFailureReason,
+})
+
+/**
+ * DatasetDescriptionEventResponse
+ *
+ * A stream ends with one complete draft or one failure.
+ */
+export const zDatasetDescriptionEventResponse = z.union([
+  zDatasetDescriptionProgress,
+  zDatasetDescriptionResult,
+  zDatasetDescriptionFailure,
+])
 
 /**
  * MetadataDetail
@@ -2654,6 +2694,15 @@ export const zGetDatasetsByDatasetIdBatchByBatchIndexingStatusPath = z.object({
  * Indexing status retrieved successfully
  */
 export const zGetDatasetsByDatasetIdBatchByBatchIndexingStatusResponse = zDocumentStatusListResponse
+
+export const zPostDatasetsByDatasetIdDescriptionDraftPath = z.object({
+  dataset_id: z.uuid(),
+})
+
+/**
+ * Description draft
+ */
+export const zPostDatasetsByDatasetIdDescriptionDraftResponse = zDatasetDescriptionEventResponse
 
 export const zDeleteDatasetsByDatasetIdDocumentsPath = z.object({
   dataset_id: z.uuid(),

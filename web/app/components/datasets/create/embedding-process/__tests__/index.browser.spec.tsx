@@ -1,4 +1,7 @@
-import type { DocumentStatusResponse } from '@dify/contracts/api/console/datasets/types.gen'
+import type {
+  DatasetDescriptionEventResponse,
+  DocumentStatusResponse,
+} from '@dify/contracts/api/console/datasets/types.gen'
 import type { consoleClient } from '@/service/console'
 import { zDocumentResponse } from '@dify/contracts/api/console/datasets/zod.gen'
 import { useQuery } from '@tanstack/react-query'
@@ -8,9 +11,11 @@ import { ProcessMode } from '@/models/datasets'
 import { consoleQuery } from '@/service/console'
 import { createConfigurationModalTestWrapper } from '@/test/configuration-modals-browser'
 import { TEST_DATASET_ID } from '@/test/console/ids'
-import { setupFakeApi } from '@/test/fake-api'
+import { apiError, setupFakeApi } from '@/test/fake-api'
+import { createDatasetFixture } from '@/test/fixtures/dataset'
 import { createTestNavigation } from '@/test/navigation'
 import { RETRIEVE_METHOD } from '@/types/app'
+import StepThree from '../../step-three'
 import EmbeddingProcess from '../index'
 
 const document = zDocumentResponse.parse({
@@ -58,6 +63,15 @@ const fake = setupFakeApi(() => ({
     datasets: {
       processRule: { get: async () => rule },
       byDatasetId: {
+        descriptionDraft: {
+          async *post(): AsyncGenerator<DatasetDescriptionEventResponse> {
+            yield { event: 'result', description: 'Annual reports' }
+          },
+        },
+        patch: ({ body }) => ({
+          ...createDatasetFixture({ description: body.description }),
+          partial_member_list: [],
+        }),
         documents: {
           get: async () => ({ data: [], total: 2, has_more: false, page: 1, limit: 20 }),
         },
@@ -73,11 +87,13 @@ async function setup({
   edition = 'COMMUNITY',
   indexingType = 'high_quality',
   showDocumentSummary = false,
+  creating = false,
 }: {
   plan?: 'sandbox' | 'professional' | 'team'
   edition?: 'CLOUD' | 'COMMUNITY'
   indexingType?: string
   showDocumentSummary?: boolean
+  creating?: boolean
 } = {}) {
   const { queryClient, wrapper: Providers } = createConfigurationModalTestWrapper({
     systemFeatures: { deployment_edition: edition },
@@ -101,13 +117,23 @@ async function setup({
   const { NavigationProvider } = createTestNavigation({ url: '/datasets/create' })
   return render(
     <Providers>
-      <EmbeddingProcess
-        datasetId={TEST_DATASET_ID}
-        batchId="batch-1"
-        documents={[document]}
-        indexingType={indexingType}
-        retrievalMethod={RETRIEVE_METHOD.semantic}
-      />
+      {creating ? (
+        <StepThree
+          creationCache={{
+            dataset: { id: TEST_DATASET_ID, name: 'Reports', description: 'Initial summary' },
+            batch: 'batch-1',
+            documents: [document],
+          }}
+        />
+      ) : (
+        <EmbeddingProcess
+          datasetId={TEST_DATASET_ID}
+          batchId="batch-1"
+          documents={[document]}
+          indexingType={indexingType}
+          retrievalMethod={RETRIEVE_METHOD.semantic}
+        />
+      )}
       {showDocumentSummary && <DocumentSummary />}
     </Providers>,
     { wrapper: NavigationProvider },
@@ -294,4 +320,60 @@ it('uses keyword retrieval for economical indexing even when semantic retrieval 
   await expect
     .element(screen.getByText('dataset.retrieval.semantic_search.title', { exact: true }))
     .not.toBeInTheDocument()
+})
+
+it('saves a reviewed description after indexing a new knowledge base', async () => {
+  const screen = await setup({ creating: true })
+  const description = screen.getByRole('textbox', { name: 'datasetSettings.form.desc' })
+  await expect.element(description).toHaveValue('Initial summary')
+  await screen.getByRole('button', { name: 'datasetSettings.descriptionDraft.generate' }).click()
+  await screen.getByRole('button', { name: 'datasetSettings.descriptionDraft.apply' }).click()
+  await expect.element(description).toHaveValue('Annual reports')
+  const update = fake.console.datasets.byDatasetId.patch
+  expect(update).not.toHaveBeenCalled()
+  await description.fill('Annual reports for Europe')
+  await screen.getByRole('button', { name: 'common.operation.save' }).click()
+  await expect
+    .poll(() => update)
+    .toHaveBeenCalledWith({
+      params: { dataset_id: TEST_DATASET_ID },
+      // The fake applies the input schema's default to an omitted is_multimodal field.
+      body: expect.objectContaining({ description: 'Annual reports for Europe' }),
+    })
+  await expect.element(screen.getByText('common.api.saved')).toBeVisible()
+})
+
+it('does not offer a draft when the first import ended without any indexed documents', async () => {
+  fake.console.datasets.byDatasetId.batch.byBatch.indexingStatus.get.mockResolvedValue({
+    data: [status({ indexing_status: 'error', error: 'Parse failed' })],
+  })
+  const screen = await setup({ creating: true })
+  await expect
+    .element(screen.getByRole('button', { name: 'common.error', exact: true }))
+    .toBeVisible()
+  await expect
+    .element(screen.getByRole('button', { name: 'datasetSettings.descriptionDraft.generate' }))
+    .not.toBeInTheDocument()
+})
+
+it('can restore the initial description after a later save fails', async () => {
+  const screen = await setup({ creating: true })
+  const description = screen.getByRole('textbox', { name: 'datasetSettings.form.desc' })
+  const save = screen.getByRole('button', { name: 'common.operation.save' })
+  await description.fill('First revision')
+  await save.click()
+  await expect.element(screen.getByText('common.api.saved')).toBeVisible()
+  fake.console.datasets.byDatasetId.patch.mockRejectedValueOnce(
+    apiError({ status: 503, code: 'SERVICE_UNAVAILABLE', message: 'offline' }),
+  )
+  await description.fill('Second revision')
+  await save.click()
+  await expect.element(screen.getByText('common.actionMsg.modifiedUnsuccessfully')).toBeVisible()
+  await expect.element(description).toHaveValue('Second revision')
+  await description.fill('First revision')
+  await expect.element(save).toBeDisabled()
+  await description.fill('Initial summary')
+  await expect.element(save).toBeEnabled()
+  await save.click()
+  await expect.element(screen.getByText('common.api.saved')).toBeVisible()
 })

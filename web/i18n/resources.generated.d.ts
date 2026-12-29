@@ -3679,6 +3679,15 @@ export default interface Resources {
   }
   datasetSettings: {
     desc: 'Here you can modify the properties and retrieval settings of this Knowledge.'
+    'descriptionDraft.apply': 'Use description'
+    'descriptionDraft.dismiss': 'Discard draft'
+    'descriptionDraft.empty': 'No indexed text yet. Enable and index a document first.'
+    'descriptionDraft.failed': 'Couldn’t generate a description. Try again.'
+    'descriptionDraft.generate': 'Generate with AI'
+    'descriptionDraft.hint': 'The workspace’s default model summarizes all indexed text in enabled documents. Large knowledge bases may need multiple model calls.'
+    'descriptionDraft.modelUnavailable': 'Choose a default language model in the workspace settings.'
+    'descriptionDraft.progress': 'Batches processed · {{completed}}'
+    'descriptionDraft.stop': 'Stop generating'
     'form.changeIcon': 'Change knowledge icon'
     'form.chunkStructure.description': ' about Chunk Structure.'
     'form.chunkStructure.learnMore': 'Learn more'

@@ -5,7 +5,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 
 import pytest
-from sqlalchemy import event, select
+from sqlalchemy import Engine, event, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from core.rag.index_processor.constant.index_type import IndexStructureType
@@ -642,3 +642,60 @@ def test_list_segments_query_count_is_bounded_for_hierarchical_documents(
     assert len(page_queries) == len(single_queries)
     assert len(full_page.items) == 20
     assert all(len(item.child_chunks) == 1 and len(item.attachments) == 1 for item in full_page.items)
+
+
+def test_description_reads_all_searchable_text_outside_transactions(
+    sqlite_session_factory: sessionmaker[Session], sqlite_engine: Engine
+) -> None:
+    """Include every indexed paragraph and answer once, even across page boundaries with tied positions."""
+    paragraph = DocumentSegment(
+        tenant_id="workspace-1",
+        dataset_id="dataset-1",
+        document_id="a",
+        position=1,
+        content="paragraph",
+        word_count=1,
+        tokens=1,
+        status=SegmentStatus.COMPLETED,
+        created_by="account-1",
+    )
+    expected = [f"chapter {i}" for i in range(205)]
+    chapters = [replace(paragraph, position=i // 2, content=text) for i, text in enumerate(expected)]
+    for index, chapter in enumerate(chapters):
+        chapter.id = f"segment-{index:04d}"
+
+    with sqlite_session_factory.begin() as session:
+        qa = _document("b")
+        qa.doc_form = IndexStructureType.QA_INDEX
+        session.add_all(
+            [
+                _dataset("dataset-1", "workspace-1"),
+                _dataset("dataset-2", "workspace-1"),
+                _document("a"),
+                qa,
+                _document("disabled", enabled=False),
+                _document("archived", archived=True),
+                _document("pending", status=IndexingStatus.INDEXING),
+                _document("other", dataset_id="dataset-2"),
+                *reversed(chapters),
+                replace(paragraph, document_id="b", content="Which city?", answer="Shanghai"),
+                replace(paragraph, document_id="disabled"),
+                replace(paragraph, document_id="archived"),
+                replace(paragraph, document_id="pending"),
+                replace(paragraph, document_id="other", dataset_id="dataset-2"),
+                replace(paragraph, tenant_id="workspace-2"),
+                replace(paragraph, enabled=False),
+                replace(paragraph, status=SegmentStatus.WAITING),
+                replace(paragraph, content="   "),
+            ]
+        )
+
+    repository = SQLAlchemySegmentRepository(session_factory=sqlite_session_factory)
+    connections: list[object] = []
+    event.listen(sqlite_engine, "checkout", lambda dbapi, *_: connections.append(dbapi))
+    event.listen(sqlite_engine, "checkin", lambda dbapi, *_: connections.remove(dbapi))
+    texts = repository.iter_description_text(DatasetRef("workspace-1", "dataset-1"))
+    assert next(texts) == expected[0]
+    assert connections == []
+    assert list(texts) == [*expected[1:], "Which city?\nShanghai"]
+    assert list(repository.iter_description_text(DatasetRef("workspace-2", "dataset-1"))) == []

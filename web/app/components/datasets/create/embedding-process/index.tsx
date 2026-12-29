@@ -1,4 +1,7 @@
-import type { DocumentResponse } from '@dify/contracts/api/console/datasets/types.gen'
+import type {
+  DatasetResponse,
+  DocumentResponse,
+} from '@dify/contracts/api/console/datasets/types.gen'
 import type { RETRIEVE_METHOD } from '@/types/app'
 import { buttonVariants } from '@langgenius/dify-ui/button'
 import { cn } from '@langgenius/dify-ui/cn'
@@ -14,6 +17,7 @@ import { useDatasetApiAccessUrl } from '@/hooks/use-api-access-url'
 import { consoleQuery } from '@/service/console'
 import { invalidateQueryKeys } from '@/service/query-invalidation'
 import IndexingProgressItem from './indexing-progress-item'
+import { NewDatasetDescription } from './new-dataset-description'
 import RuleDetail from './rule-detail'
 import UpgradeBanner from './upgrade-banner'
 import { useIndexingStatusPolling } from './use-indexing-status-polling'
@@ -21,6 +25,7 @@ import { createDocumentLookup } from './utils'
 
 type EmbeddingProcessProps = {
   datasetId: string
+  createdDataset?: DatasetResponse
   batchId: string
   documents?: DocumentResponse[]
   indexingType?: string
@@ -91,6 +96,7 @@ const ActionButtons = ({
 
 const EmbeddingProcess = ({
   datasetId,
+  createdDataset,
   batchId,
   documents = [],
   indexingType,
@@ -163,6 +169,12 @@ const EmbeddingProcess = ({
             />
           ))}
         </div>
+
+        {createdDataset &&
+          isEmbeddingCompleted &&
+          statusList.some((item) => item.indexing_status === 'completed') && (
+            <NewDatasetDescription key={createdDataset.id} dataset={createdDataset} />
+          )}
 
         <Separator orientation="horizontal" className="my-0 h-[0.5px] bg-divider-subtle" />
 

@@ -35,6 +35,7 @@ export const READ_ONLY_POSTS = [
   'apps.byAppId.workflows.draft.testCredentials.preflight.post',
   'datasets.indexingEstimate.post',
   'datasets.notionIndexingEstimate.post',
+  'datasets.byDatasetId.descriptionDraft.post',
   'datasets.byDatasetId.documents.downloadZip.post',
   'datasets.byDatasetId.evaluation.template.download.post',
   'fileScan.providers.byProviderId.test.post',

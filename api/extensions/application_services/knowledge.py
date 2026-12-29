@@ -40,6 +40,8 @@ from services.knowledge.api_key_service import DatasetApiKeyService
 from services.knowledge.dataset_access import DatasetAccessService
 from services.knowledge.datasets.adapters import SQLAlchemyDatasetOperations
 from services.knowledge.datasets.application import DatasetApplicationService
+from services.knowledge.datasets.description import DatasetDescriptionService
+from services.knowledge.datasets.description_model import default_description_model
 from services.knowledge.datasets.model_configuration import KnowledgeModelConfigurationGateway
 from services.knowledge.datasets.task_gateway import dispatch_dataset_cleanup
 from services.knowledge.datasets.upgrades import KnowledgeUpgradeApplicationService
@@ -113,6 +115,7 @@ class KnowledgeServices:
     admission: DatasetAdmissionService
     metadata: MetadataService
     datasets: DatasetApplicationService
+    descriptions: DatasetDescriptionService
     external: ExternalKnowledgeApplicationService
     retrieval: KnowledgeRetriever
     hit_testing: HitTestingApplicationService
@@ -262,6 +265,12 @@ def build_knowledge_services(
         tidb_fulltext=dify_config.TIDB_VECTOR_ENABLE_FULLTEXT_SEARCH,
     )
     return KnowledgeServices(
+        descriptions=DatasetDescriptionService(
+            dataset_access=dataset_access,
+            source=segments,
+            model_for=default_description_model,
+            max_length=dify_config.DATASET_DESCRIPTION_MAX_LENGTH,
+        ),
         inner_retrieval=InnerKnowledgeRetrievalService(
             scope=SQLAlchemyInnerKnowledgeRetrievalScope(session_factory=database_client),
             retrieval=retrieval,

@@ -22,6 +22,7 @@ import { IconPicker, IconPickerContent, IconPickerTrigger } from '@/app/componen
 import { toast } from '@/app/notifications'
 import { consoleQuery } from '@/service/console'
 import { getErrorMessage } from '@/utils/error-message'
+import { DescriptionDraft } from '../description-draft'
 
 type RenameDatasetModalProps = Required<Pick<DialogProps, 'open' | 'onOpenChange'>> & {
   dataset: {
@@ -38,6 +39,7 @@ type RenameDatasetModalProps = Required<Pick<DialogProps, 'open' | 'onOpenChange
     } | null
     id: string
     name: string
+    provider?: string
   }
   onSuccess?: () => void
 }
@@ -205,6 +207,14 @@ function RenameDatasetForm({
             placeholder={t(($) => $['form.descPlaceholder'], { ns: 'datasetSettings' })}
           />
         </Field>
+        {dataset.provider === 'vendor' && (
+          <DescriptionDraft
+            key={dataset.id}
+            datasetId={dataset.id}
+            onApply={setDescription}
+            disabled={loading}
+          />
+        )}
       </DialogBody>
       <DialogFooter>
         <DialogClose disabled={loading} render={<Button type="button" />}>

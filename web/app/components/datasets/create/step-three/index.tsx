@@ -71,6 +71,7 @@ const StepThree = ({
           )}
           <EmbeddingProcess
             datasetId={datasetId || creationCache?.dataset?.id || ''}
+            createdDataset={datasetId ? undefined : creationCache?.dataset}
             batchId={creationCache?.batch || ''}
             documents={creationCache?.documents}
             indexingType={creationCache?.dataset?.indexing_technique || indexingType}

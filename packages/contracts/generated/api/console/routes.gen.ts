@@ -1023,6 +1023,7 @@ export const consoleRoutes: ConsoleRoutes = {
           indexingStatus: { get: 'GET /datasets/{dataset_id}/batch/{batch}/indexing-status' },
         },
       },
+      descriptionDraft: { post: 'POST /datasets/{dataset_id}/description-draft' },
       documents: {
         delete: 'DELETE /datasets/{dataset_id}/documents',
         get: 'GET /datasets/{dataset_id}/documents',

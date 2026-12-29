@@ -1,20 +1,27 @@
+import logging
 from collections.abc import Generator
 from contextlib import contextmanager
 from datetime import datetime
+from enum import StrEnum
 from http import HTTPStatus
-from typing import Annotated, Any, Never
+from typing import Annotated, Any, Literal, Never
 from uuid import UUID
 
-from flask import request
+from flask import Response, request
 from flask_restx import Resource
-from pydantic import BaseModel, Field, TypeAdapter, ValidationError, field_validator, model_validator
+from pydantic import BaseModel, Field, RootModel, TypeAdapter, ValidationError, field_validator, model_validator
 from werkzeug.exceptions import BadRequest, Conflict, Forbidden, NotFound
 
 from configs import dify_config
 from controllers.common.errors import InvalidArgumentError, NotFoundError
 from controllers.common.fields import ApiBaseUrlResponse, SimpleResultResponse, UsageCheckResponse
 from controllers.common.rbac import DatasetId, RBACCheck, Workspace, enforce_rbac_checks
-from controllers.common.schema import query_params_from_model, register_response_schema_models, register_schema_models
+from controllers.common.schema import (
+    query_params_from_model,
+    register_response_schema_models,
+    register_schema_models,
+    typed_event_stream_response,
+)
 from controllers.console import console_ns
 from controllers.console.apikey import API_KEY_DELETE_ROLES, api_key_create_errors, api_key_errors
 from controllers.console.app.error import ProviderNotInitializeError
@@ -47,7 +54,7 @@ from fields.dataset_fields import (
 from fields.document_fields import DocumentStatusListResponse
 from fields.knowledge_fs.idempotency import KnowledgeFSIdempotencyHeader
 from libs.external_api import error_responses
-from libs.helper import build_icon_url, dump_response, to_timestamp
+from libs.helper import build_icon_url, compact_generate_response, dump_response, to_timestamp
 from machinery.context import RequestContext
 from models.account import TenantAccountRole
 from models.enums import DatasetQuerySource
@@ -65,6 +72,11 @@ from services.knowledge.datasets.contracts import (
     DatasetConcurrentUpdateError as DatasetConcurrentUpdateFailure,
 )
 from services.knowledge.datasets.contracts import DatasetListFilter
+from services.knowledge.datasets.description import (
+    DescriptionModelUnavailableError,
+    DescriptionProgress,
+    NoDescriptionContentError,
+)
 from services.knowledge.datasets.upgrades import KnowledgeFSUpgradeUnavailableError
 from services.knowledge.entities.indexing_estimate import (
     NewEstimateSource,
@@ -354,6 +366,33 @@ class DatasetQueryListResponse(ResponseModel):
     page: int
 
 
+class DescriptionFailureReason(StrEnum):
+    EMPTY = "empty"
+    MODEL_UNAVAILABLE = "model_unavailable"
+    FAILED = "failed"
+
+
+class DatasetDescriptionProgress(ResponseModel):
+    event: Literal["progress"]
+    completed: int
+
+
+class DatasetDescriptionResult(ResponseModel):
+    event: Literal["result"]
+    description: str
+
+
+class DatasetDescriptionFailure(ResponseModel):
+    event: Literal["error"]
+    reason: DescriptionFailureReason
+
+
+class DatasetDescriptionEventResponse(
+    RootModel[DatasetDescriptionProgress | DatasetDescriptionResult | DatasetDescriptionFailure]
+):
+    """A stream ends with one complete draft or one failure."""
+
+
 class RelatedAppResponse(ResponseModel):
     id: str
     name: str
@@ -409,6 +448,7 @@ register_schema_models(
 )
 register_response_schema_models(
     console_ns,
+    DatasetDescriptionEventResponse,
     DatasetDetailResponse,
     DatasetDetailWithPartialMembersResponse,
     DatasetListResponse,
@@ -475,6 +515,49 @@ class DatasetListApi(Resource):
             DatasetDetailWithPartialMembersResponse,
             {**result, "permission_keys": get_dataset_permission_keys(request_context, result["id"])},
         ), 201
+
+
+@console_ns.route("/datasets/<uuid:dataset_id>/description-draft")
+class DatasetDescriptionDraftApi(Resource):
+    @console_ns.doc("generate_dataset_description")
+    @typed_event_stream_response(console_ns, DatasetDescriptionEventResponse)
+    @console_ns.response(200, "Description draft", console_ns.models[DatasetDescriptionEventResponse.__name__])
+    @console_ns.response(404, "Dataset not found")
+    @console_account_admission(
+        allowed_roles=_DATASET_EDIT_ROLES,
+        rbac_checks=(RBACCheck(RBACPermission.DATASET_EDIT, DatasetId()),),
+        billing_rate_limit="knowledge",
+    )
+    def post(self, request_context: RequestContext, dataset_id: UUID) -> Response:
+        """Generate a knowledge base description for an editor. The draft is never saved by this endpoint."""
+        try:
+            events = application_services().knowledge.descriptions.generate(request_context, dataset_id=str(dataset_id))
+        except Exception as error:
+            _raise_dataset_error(error)
+
+        def generate() -> Generator[str]:
+            """Expose only progress and a final draft or error code, keeping provider messages out of responses."""
+            try:
+                for event in events:
+                    if isinstance(event, DescriptionProgress):
+                        frame = DatasetDescriptionProgress(event="progress", completed=event.completed)
+                    else:
+                        frame = DatasetDescriptionResult(event="result", description=event.description)
+                    yield f"data: {frame.model_dump_json()}\n\n"
+                return
+            except NoDescriptionContentError:
+                reason = DescriptionFailureReason.EMPTY
+            except DescriptionModelUnavailableError:
+                reason = DescriptionFailureReason.MODEL_UNAVAILABLE
+            except Exception as error:
+                logging.getLogger(__name__).warning(
+                    "Dataset description generation failed for %s (%s)", dataset_id, type(error).__name__
+                )
+                reason = DescriptionFailureReason.FAILED
+            failure = DatasetDescriptionFailure(event="error", reason=reason)
+            yield f"data: {failure.model_dump_json()}\n\n"
+
+        return compact_generate_response(generate())
 
 
 @console_ns.route("/datasets/<uuid:dataset_id>")

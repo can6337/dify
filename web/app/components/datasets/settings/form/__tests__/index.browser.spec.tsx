@@ -1,4 +1,7 @@
-import type { DatasetDetailWithPartialMembersResponse } from '@dify/contracts/api/console/datasets/types.gen'
+import type {
+  DatasetDescriptionEventResponse,
+  DatasetDetailWithPartialMembersResponse,
+} from '@dify/contracts/api/console/datasets/types.gen'
 import { createInstance } from 'i18next'
 import { NuqsTestingAdapter } from 'nuqs/adapters/testing'
 import { I18nextProvider } from 'react-i18next'
@@ -37,6 +40,11 @@ function installDatasetApi(initial: DatasetDetailWithPartialMembersResponse) {
       datasets: {
         byDatasetId: {
           get: async () => dataset,
+          descriptionDraft: {
+            async *post(): AsyncGenerator<DatasetDescriptionEventResponse> {
+              yield { event: 'result', description: 'Covers invoices and payment terms' }
+            },
+          },
           patch: async ({ body }) => {
             dataset = { ...dataset, ...body } as DatasetDetailWithPartialMembersResponse
             return dataset
@@ -141,6 +149,29 @@ async function setup(
   return screen
 }
 
+it('offers a retry after indexing without losing unsaved settings or saving a generated draft', async () => {
+  const screen = await setup({ description: 'Initial description' })
+  const description = screen.getByRole('textbox', { name: 'Description', exact: true })
+  const generate = screen.getByRole('button', { name: 'Generate with AI', exact: true })
+  await description.fill('My unsaved notes')
+  const endpoints = fake.console.datasets.byDatasetId
+  endpoints.descriptionDraft.post.mockImplementationOnce(
+    async function* (): AsyncGenerator<DatasetDescriptionEventResponse> {
+      yield { event: 'error', reason: 'empty' }
+    },
+  )
+  await generate.click()
+  await expect
+    .element(screen.getByRole('alert'))
+    .toHaveTextContent(datasetSettings['descriptionDraft.empty'])
+  await expect.element(description).toHaveValue('My unsaved notes')
+  await generate.click()
+  await screen.getByRole('button', { name: 'Use description' }).click()
+  await expect.element(description).toHaveValue('Covers invoices and payment terms')
+  await expect.element(screen.getByRole('alert')).not.toBeInTheDocument()
+  expect(endpoints.patch).not.toHaveBeenCalled()
+})
+
 it('saves edited basic information once while pending and refreshes the dataset title', async () => {
   const screen = await setup()
   const pending = hold(fake.console.datasets.byDatasetId.patch)
@@ -203,6 +234,9 @@ it('disables basic information and permissions when the embedding model is unava
   await expect
     .element(screen.getByRole('textbox', { name: 'Description', exact: true }))
     .toBeDisabled()
+  await expect
+    .element(screen.getByRole('button', { name: 'Generate with AI', exact: true }))
+    .not.toBeInTheDocument()
   await expect.element(screen.getByRole('button', { name: 'Permissions Only me' })).toBeDisabled()
 })
 
@@ -214,6 +248,9 @@ it('prevents readonly users from editing basic information, opening the picker o
   await expect
     .element(screen.getByRole('textbox', { name: 'Description', exact: true }))
     .toBeDisabled()
+  await expect
+    .element(screen.getByRole('button', { name: 'Generate with AI', exact: true }))
+    .not.toBeInTheDocument()
   await expect.element(screen.getByRole('button', { name: 'Permissions Only me' })).toBeDisabled()
   const icon = screen.getByRole('button', { name: 'Change knowledge icon' })
   await expect.element(icon).toBeDisabled()

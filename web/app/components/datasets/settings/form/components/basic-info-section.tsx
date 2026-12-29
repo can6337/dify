@@ -13,6 +13,7 @@ import {
   datasetPermissionFieldVisible,
   systemFeaturesQueryOptions,
 } from '@/features/system-features/client'
+import { DescriptionDraft } from '../../../description-draft'
 import PermissionSelector from '../../permission-selector'
 
 const rowClass = 'flex min-w-0 flex-col gap-2 @3xl/settings:flex-row @3xl/settings:gap-x-1'
@@ -110,6 +111,15 @@ const BasicInfoSection = ({
             value={description}
             onValueChange={(value) => setDescription(value)}
           />
+          {!readonly &&
+            currentDataset?.embedding_available &&
+            currentDataset.provider === 'vendor' && (
+              <DescriptionDraft
+                key={currentDataset.id}
+                datasetId={currentDataset.id}
+                onApply={setDescription}
+              />
+            )}
         </div>
       </div>
 

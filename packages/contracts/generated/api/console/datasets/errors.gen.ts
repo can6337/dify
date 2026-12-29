@@ -290,7 +290,7 @@ export const patch5Errors = {
   provider_not_initialize: { status: 400, data: zProviderNotInitializeError },
 }
 
-export const post12Errors = {
+export const post13Errors = {
   provider_not_initialize: { status: 400, data: zProviderNotInitializeError },
 }
 
@@ -306,7 +306,7 @@ export const patch7Errors = {
   child_chunk_indexing_error: { status: 500, data: zChildChunkIndexingError },
 }
 
-export const post14Errors = {
+export const post15Errors = {
   child_chunk_indexing_error: { status: 500, data: zChildChunkIndexingError },
   provider_not_initialize: { status: 400, data: zProviderNotInitializeError },
 }
@@ -323,7 +323,7 @@ export const get23Errors = {
 
 export const get24Errors = { invalid_metadata: { status: 400, data: zInvalidMetadataError } }
 
-export const post15Errors = {
+export const post16Errors = {
   model_currently_not_support: { status: 400, data: zModelCurrentlyNotSupportError },
   provider_not_initialize: { status: 400, data: zProviderNotInitializeError },
   provider_quota_exceeded: { status: 400, data: zProviderQuotaExceededError },
@@ -335,7 +335,7 @@ export const get28Errors = { paid_plan_required: { status: 403, data: zPaidPlanR
 
 export const get29Errors = { paid_plan_required: { status: 403, data: zPaidPlanRequiredError } }
 
-export const post16Errors = {
+export const post17Errors = {
   evaluation_config_invalid: { status: 400, data: zEvaluationConfigInvalidError },
   evaluation_dataset_invalid: { status: 400, data: zEvaluationDatasetInvalidError },
   evaluation_framework_not_configured: {
@@ -346,9 +346,9 @@ export const post16Errors = {
   paid_plan_required: { status: 403, data: zPaidPlanRequiredError },
 }
 
-export const post17Errors = { paid_plan_required: { status: 403, data: zPaidPlanRequiredError } }
+export const post18Errors = { paid_plan_required: { status: 403, data: zPaidPlanRequiredError } }
 
-export const post18Errors = {
+export const post19Errors = {
   evaluation_config_invalid: { status: 400, data: zEvaluationConfigInvalidError },
   evaluation_dataset_invalid: { status: 400, data: zEvaluationDatasetInvalidError },
   evaluation_framework_not_configured: {
@@ -361,7 +361,7 @@ export const post18Errors = {
 
 export const get30Errors = { paid_plan_required: { status: 403, data: zPaidPlanRequiredError } }
 
-export const post19Errors = { paid_plan_required: { status: 403, data: zPaidPlanRequiredError } }
+export const post20Errors = { paid_plan_required: { status: 403, data: zPaidPlanRequiredError } }
 
 export const get31Errors = { paid_plan_required: { status: 403, data: zPaidPlanRequiredError } }
 
@@ -370,18 +370,18 @@ export const put2Errors = {
   paid_plan_required: { status: 403, data: zPaidPlanRequiredError },
 }
 
-export const post20Errors = {
+export const post21Errors = {
   dataset_access_denied: { status: 403, data: zDatasetAccessDeniedError },
 }
 
-export const post21Errors = {
+export const post22Errors = {
   completion_request_error: { status: 400, data: zCompletionRequestError },
   model_currently_not_support: { status: 400, data: zModelCurrentlyNotSupportError },
   provider_not_initialize: { status: 400, data: zProviderNotInitializeError },
   provider_quota_exceeded: { status: 400, data: zProviderQuotaExceededError },
 }
 
-export const post23Errors = {
+export const post24Errors = {
   knowledge_fs_upgrade_models_unavailable: {
     status: 422,
     data: zKnowledgeFsUpgradeModelsUnavailableError,
@@ -393,14 +393,14 @@ export const get37Errors = {
   dataset_access_denied: { status: 403, data: zDatasetAccessDeniedError },
 }
 
-export const post26Errors = { invalid_action: { status: 400, data: zInvalidActionError } }
+export const post27Errors = { invalid_action: { status: 400, data: zInvalidActionError } }
 
 export const patch10Errors = {
   dataset_concurrent_update: { status: 409, data: zDatasetConcurrentUpdateError },
 }
 
-export const post27Errors = { max_keys_exceeded: { status: 400, data: zMaxKeysExceededError } }
+export const post28Errors = { max_keys_exceeded: { status: 400, data: zMaxKeysExceededError } }
 
-export const post28Errors = {
+export const post29Errors = {
   dataset_name_duplicate: { status: 409, data: zDatasetNameDuplicateError },
 }
