@@ -141,6 +141,17 @@ User-uploaded files across upload surfaces (Console, WebApp, Service API, OpenAP
 - **WHEN** a referencing record is deleted
 - **THEN** reference-counted reclamation retains the file until its last reference is removed, and app deletion preserves account-owned uploads
 
+### Requirement: Preserve message history when remote attachments are unavailable
+
+Message history SHALL remain readable if a metadata request for a stored external URL exhausts its retries. Files backed by an upload record SHALL still use that record for resolution.
+
+#### Scenario: A remote attachment is offline when reading a message
+
+- **GIVEN** a saved message with a remote attachment that has no upload record
+- **WHEN** the attachment host cannot return metadata after retries
+- **THEN** the list and detail views retain the message and the attachment's original ID, URL and type
+- **AND** the attachment shows a fallback filename and an unknown size
+
 ### Requirement: Extracted document images lifecycle
 
 Images extracted from uploaded documents during indexing SHALL be stored per workspace, exposed via signed preview links, and reclaimed via reference counting when knowledge resources are deleted.

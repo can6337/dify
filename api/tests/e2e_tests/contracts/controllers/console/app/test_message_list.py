@@ -13,6 +13,8 @@ from werkzeug.test import TestResponse
 
 from constants import COOKIE_NAME_CSRF_TOKEN, HEADER_NAME_CSRF_TOKEN
 from controllers.console.app.message import AgentChatMessageListApi, AgentMessageApi, ChatMessageListApi, MessageApi
+from core.file import remote_fetcher
+from core.helper.ssrf_proxy import MaxRetriesExceededError
 from core.workflow.nodes.human_input.entities import FormDefinition, UserActionConfig
 from enums.account import TenantAccountRole
 from graphon.file import FileTransferMethod, FileType
@@ -158,10 +160,18 @@ def _add_extra_content(state: _Harness, message_id: str) -> HumanInputForm:
     return form
 
 
+# spec: file-handling/a-remote-attachment-is-offline-when-reading-a-message
 @pytest.mark.parametrize("kind", ["app", "agent"])
 def test_list_preserves_complete_response_and_older_page_order(
-    harness: _Harness, kind: Literal["app", "agent"]
+    harness: _Harness, kind: Literal["app", "agent"], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """A missing metadata response must leave the list, detail and subsequent page readable."""
+
+    def unavailable(method: str, url: str, **_kwargs: object) -> None:
+        assert (method, url) == ("HEAD", "https://example.com/photo%20one.png?view=1")
+        raise MaxRetriesExceededError("Attachment host unavailable")
+
+    monkeypatch.setattr(remote_fetcher, "make_request", unavailable)
     route = _route(harness, kind)
     oldest = _older_message(harness, age=2)
     middle = _older_message(harness, age=1)
@@ -182,7 +192,7 @@ def test_list_preserves_complete_response_and_older_page_order(
             message_id=middle.id,
             type=FileType.IMAGE,
             transfer_method=FileTransferMethod.REMOTE_URL,
-            url="https://example.com/photo.png",
+            url="https://example.com/photo%20one.png?view=1",
             created_by_role=CreatorUserRole.ACCOUNT,
             created_by=harness.account.id,
         )
@@ -247,8 +257,14 @@ def test_list_preserves_complete_response_and_older_page_order(
     assert item["annotation_hit_history"]["annotation_id"] == annotation.id
     assert item["annotation_hit_history"]["annotation_create_account"]["id"] == harness.account.id
     assert item["agent_thoughts"][0]["thought"] == "Consider the request"
-    assert item["message_files"][0]["id"] == attachment.id
-    assert item["message_files"][0]["url"] == "https://example.com/photo.png"
+    [saved_file] = item["message_files"]
+    assert saved_file["id"] == attachment.id
+    assert saved_file["url"] == attachment.url
+    assert saved_file["transfer_method"] == "remote_url"
+    assert saved_file["type"] == "image"
+    assert saved_file["filename"] == "photo one.png"
+    assert saved_file["mime_type"] == "image/png"
+    assert saved_file["size"] == -1
     assert item["extra_contents"][0]["workflow_run_id"] == form.workflow_run_id
     assert item["extra_contents"][0]["submitted"] is False
     detail_route = route.removesuffix("/chat-messages") + f"/messages/{middle.id}"

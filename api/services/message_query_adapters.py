@@ -1,5 +1,6 @@
 """File and execution-content infrastructure for detached message projections."""
 
+import mimetypes
 from collections.abc import Sequence
 from typing import cast
 
@@ -7,7 +8,9 @@ from pydantic import JsonValue
 from sqlalchemy.orm import Session, sessionmaker
 
 from core.app.file_access import DatabaseFileAccessController
+from core.helper.ssrf_proxy import MaxRetriesExceededError
 from factories import file_factory
+from factories.file_factory.remote import extract_filename
 from graphon.file import FILE_MODEL_IDENTITY, FileTransferMethod
 from models.model import Message, MessageFileInfo
 from models.utils.file_input_compat import build_file_from_input_mapping
@@ -59,6 +62,10 @@ class MessageFileResolver:
         return MessageFileProjection(inputs=restored_inputs, answer=signed_answer, files=restored_files)
 
     def _file(self, source: MessageFileReference, *, tenant_id: str) -> MessageFileRecord:
+        """Render a saved attachment using its URL if the metadata lookup exhausts its retries.
+
+        Uploads and tool files still require their stored records.
+        """
         upload_file_id = source.upload_file_id
         mapping: dict[str, object] = {
             "id": source.id,
@@ -83,12 +90,26 @@ class MessageFileResolver:
             case _:
                 raise ValueError(f"MessageFile {source.id} has an invalid transfer_method {source.transfer_method}")
 
-        file = cast(
-            MessageFileInfo,
-            file_factory.build_from_mapping(
+        try:
+            resolved = file_factory.build_from_mapping(
                 mapping=mapping, tenant_id=tenant_id, access_controller=self._access_controller
-            ).to_dict(),
-        )
+            )
+        except MaxRetriesExceededError:
+            if source.transfer_method != FileTransferMethod.REMOTE_URL or upload_file_id is not None or not source.url:
+                raise
+            filename = extract_filename(source.url, content_disposition=None) or f"{source.id}.bin"
+            file = MessageFileInfo(
+                id=source.id,
+                filename=filename,
+                type=source.type,
+                url=source.url,
+                mime_type=mimetypes.guess_file_type(filename)[0],
+                size=-1,
+                transfer_method=source.transfer_method,
+            )
+        else:
+            file = cast(MessageFileInfo, resolved.to_dict())
+
         return MessageFileRecord(
             id=file["id"],
             filename=file["filename"],
