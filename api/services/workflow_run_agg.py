@@ -25,7 +25,6 @@ from core.app.layers.pause_state_persist_layer import (
 from core.app.layers.trigger_post_layer import TriggerPostLayer
 from core.db.session_factory import session_factory
 from core.repositories.human_input_repository import HumanInputFormRecord, HumanInputFormSubmissionRepository
-from core.tools.workflow_as_tool.repository import WorkflowToolSource
 from core.workflow.node_factory import DifyNodeFactory
 from core.workflow.node_runtime import DifyHumanInputNodeRuntime, resolve_dify_run_context
 from core.workflow.nodes.agent_v2.workspace_retirement_layer import build_workflow_agent_workspace_retirement_layer
@@ -83,6 +82,10 @@ class WorkflowRunAgg:
         workflow_execution_repository: WorkflowExecutionRepository,
         workflow_node_execution_repository: WorkflowNodeExecutionRepository,
     ) -> None:
+        """Bind layers to a prepared run with an execution ID and restore indexes and pending nodes on resume.
+
+        Invalid run context or unavailable history prevents startup before events are consumed.
+        """
         self._workflow_execution_repository = workflow_execution_repository
         self._prepared = prepared
         self._runner = runner
@@ -176,9 +179,7 @@ class WorkflowRunAgg:
         self._persistence_layer.set_node_run_indices(self.index.indices)
         self._persistence_layer.set_node_execution_history(histories)
         self._entry.graph_engine.add_layer(self.index)
-        source_histories: dict[tuple[str, str], Sequence[WorkflowNodeExecution]] = {}
         for source in self._entry.workflow_tool_sources.values():
-            key = (source.app_id, source.workflow_id)
             executions: Sequence[WorkflowNodeExecution] = ()
             if is_resuming:
                 executions = tuple(
@@ -189,17 +190,10 @@ class WorkflowRunAgg:
                     if execution.workflow_id == source.workflow_id
                 )
             self.index.seed_source(source.app_id, source.workflow_id, executions)
-            source_histories[key] = executions
+            if executions:
+                self._persistence_layer.set_node_execution_history(executions, source=source)
 
-        def source_listener(source: WorkflowToolSource, caller_workflow_id: str, caller_node_execution_id: str):
-            return self._persistence_layer.create_workflow_tool_event_listener(
-                source,
-                caller_workflow_id,
-                caller_node_execution_id,
-                node_executions=source_histories[(source.app_id, source.workflow_id)],
-            )
-
-        self._entry.workflow_tool_event_listener_factory = source_listener
+        self._entry.workflow_tool_event_listener_factory = self._persistence_layer.create_workflow_tool_event_listener
 
     @staticmethod
     @trace_span(WorkflowAppRunnerHandler)

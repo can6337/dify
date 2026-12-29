@@ -75,6 +75,48 @@ class PersistenceWorkflowInfo:
     graph_data: Mapping[str, Any]
 
 
+@dataclass(frozen=True, slots=True)
+class _SavedNodeStart:
+    """The only fields a later start can reuse from a finished execution."""
+
+    id: str
+    created_at: datetime
+
+
+class _NodeExecutionHistory:
+    """Keep each execution in one place until the next start or terminal write."""
+
+    def __init__(self, executions: Sequence[WorkflowNodeExecution]) -> None:
+        """Restore one scope's rows, keeping payloads only where later events can still update them."""
+        self.pending: dict[str, WorkflowNodeExecution] = {}
+        self._completed: dict[str, _SavedNodeStart] = {}
+        for execution in executions:
+            self.record(execution)
+
+    def previous(self, execution_id: str) -> WorkflowNodeExecution | _SavedNodeStart | None:
+        """Look up the row and start time for a repeated execution ID, or return None for a new ID."""
+        return self.pending.get(execution_id) or self._completed.get(execution_id)
+
+    def record(self, execution: WorkflowNodeExecution) -> None:
+        """Track a start or a persisted result without mutating the repository's record.
+
+        A terminal record must be saved first. Only its row identity and original time survive.
+        Pending records keep their payloads for pauses, retries and run failure.
+        """
+        key = execution.node_execution_id or execution.id
+        if execution.status in (
+            WorkflowNodeExecutionStatus.SUCCEEDED,
+            WorkflowNodeExecutionStatus.FAILED,
+            WorkflowNodeExecutionStatus.EXCEPTION,
+            WorkflowNodeExecutionStatus.STOPPED,
+        ):
+            self._completed[key] = _SavedNodeStart(execution.id, execution.created_at)
+            self.pending.pop(key, None)
+        else:
+            self.pending[key] = execution
+            self._completed.pop(key, None)
+
+
 class WorkflowPersistenceLayer(Layer):
     """Engine layer that persists workflow and node execution state."""
 
@@ -87,6 +129,7 @@ class WorkflowPersistenceLayer(Layer):
         workflow_node_execution_repository: WorkflowNodeExecutionRepository,
         trace_scope: TraceScope | None,
     ) -> None:
+        """Bind repositories for one prepared run with no active executions or restored history."""
         super().__init__()
         self._application_generate_entity = application_generate_entity
         self._workflow_info = workflow_info
@@ -95,7 +138,8 @@ class WorkflowPersistenceLayer(Layer):
         self._trace_scope = trace_scope
 
         self._workflow_execution: WorkflowExecution | None = None
-        self._node_execution_cache: dict[str, WorkflowNodeExecution] = {}
+        self._history = _NodeExecutionHistory(())
+        self._tool_histories: dict[tuple[str, str], _NodeExecutionHistory] = {}
         self._node_run_indices: Mapping[str, int] = {}
         self._workflow_tool_layers: dict[tuple[str, str], WorkflowPersistenceLayer] = {}
 
@@ -107,21 +151,30 @@ class WorkflowPersistenceLayer(Layer):
         """Consume the upper layer's indices, allocated before engine event delivery."""
         self._node_run_indices = indices
 
-    def set_node_execution_history(self, executions: Sequence[WorkflowNodeExecution]) -> None:
-        """Restore materialized history before execution starts or a source frame is scheduled."""
-        self._node_execution_cache = {
-            execution.node_execution_id or execution.id: execution for execution in executions
-        }
+    def set_node_execution_history(
+        self, executions: Sequence[WorkflowNodeExecution], *, source: WorkflowToolSource | None = None
+    ) -> None:
+        """Restore history before starting the run or creating a source listener.
+
+        Without a source, replace this layer's history. Otherwise keep a compact history for the
+        first use of that tool, so unvisited tools do not retain completed payloads on resume.
+        """
+        history = _NodeExecutionHistory(executions)
+        if source is None:
+            self._history = history
+        else:
+            self._tool_histories[source.app_id, source.workflow_id] = history
 
     def create_workflow_tool_event_listener(
         self,
         source: WorkflowToolSource,
         caller_workflow_id: str,
         caller_node_execution_id: str,
-        *,
-        node_executions: Sequence[WorkflowNodeExecution] = (),
     ) -> Callable[[NodeEvent], None]:
-        """Persist hidden tool nodes under their source app, without creating another run."""
+        """Bind a caller to the source's persistence layer, adopting restored history on first use.
+
+        The returned listener persists hidden nodes under the caller's run and requires it to have started.
+        """
         key = (source.app_id, source.workflow_id)
         tool_layer = self._workflow_tool_layers.get(key)
         if tool_layer is None:
@@ -141,7 +194,8 @@ class WorkflowPersistenceLayer(Layer):
                 trace_scope=None,
             )
             tool_layer.set_node_run_indices(self._node_run_indices)
-            tool_layer.set_node_execution_history(node_executions)
+            if key in self._tool_histories:
+                tool_layer._history = self._tool_histories.pop(key)
             self._workflow_tool_layers[key] = tool_layer
 
         def on_node_event(event: NodeEvent) -> None:
@@ -266,6 +320,10 @@ class WorkflowPersistenceLayer(Layer):
         caller_workflow_id: str | None = None,
         caller_node_execution_id: str | None = None,
     ) -> None:
+        """Start an indexed node in the current run, reusing a known row ID and original start time.
+
+        Keep the running record available to subsequent events even if the initial write raises.
+        """
         execution = self._get_workflow_execution()
         iteration_id = event.node_run_result.metadata.get(WorkflowNodeExecutionMetadataKey.ITERATION_ID)
         loop_id = event.node_run_result.metadata.get(WorkflowNodeExecutionMetadataKey.LOOP_ID)
@@ -281,7 +339,7 @@ class WorkflowPersistenceLayer(Layer):
                 "provider_id": event.provider_id,
             }
 
-        previous = self._node_execution_cache.get(event.id)
+        previous = self._history.previous(event.id)
         domain_execution = DifyWorkflowNodeExecution(
             id=previous.id if previous is not None else event.id,
             node_execution_id=event.id,
@@ -300,7 +358,7 @@ class WorkflowPersistenceLayer(Layer):
             created_at=previous.created_at if previous is not None else event.start_at,
         )
 
-        self._node_execution_cache[event.id] = domain_execution
+        self._history.record(domain_execution)
         if event.node_type == BuiltinNodeTypes.AGENT and event.node_version == "2":
             self._workflow_node_execution_repository.save_synchronously(domain_execution)
         else:
@@ -403,9 +461,10 @@ class WorkflowPersistenceLayer(Layer):
         return self._workflow_execution
 
     def _get_node_execution(self, node_execution_id: str) -> WorkflowNodeExecution:
-        if node_execution_id not in self._node_execution_cache:
+        """Return an execution awaiting updates, raising ValueError for unknown or completed IDs."""
+        if node_execution_id not in self._history.pending:
             raise ValueError(f"Node execution not found for id={node_execution_id}")
-        return self._node_execution_cache[node_execution_id]
+        return self._history.pending[node_execution_id]
 
     def _append_retry_history(self, execution: WorkflowNodeExecution, event: NodeRunRetryEvent) -> None:
         """Append a validated full attempt before repository truncation or offload."""
@@ -471,6 +530,10 @@ class WorkflowPersistenceLayer(Layer):
         update_outputs: bool = True,
         finished_at: datetime | None = None,
     ) -> None:
+        """Apply a pause or terminal result to an active execution and submit the full record.
+
+        Repository errors propagate before releasing any payload. A paused execution stays available for resume.
+        """
         node_result = recover_agent_input_text_truncations(node_result)
         actual_finished_at = finished_at or naive_utc_now()
         domain_execution.status = status
@@ -514,12 +577,13 @@ class WorkflowPersistenceLayer(Layer):
             # durable External result. Mirror the exact caller terminal in SQL.
             self._workflow_node_execution_repository.save_synchronously(domain_execution)
         self._workflow_node_execution_repository.save_with_execution_data(domain_execution)
+        self._history.record(domain_execution)
 
     def persist_unfinished_nodes_synchronously(self) -> None:
-        """Make paused participants durable before exposing a resumable pause."""
+        """Save unfinished participants before publishing a pause, propagating any write failure."""
         for tool_layer in self._workflow_tool_layers.values():
             tool_layer.persist_unfinished_nodes_synchronously()
-        for execution in self._node_execution_cache.values():
+        for execution in self._history.pending.values():
             if execution.status in (
                 WorkflowNodeExecutionStatus.RUNNING,
                 WorkflowNodeExecutionStatus.PAUSED,
@@ -528,11 +592,12 @@ class WorkflowPersistenceLayer(Layer):
                 self._workflow_node_execution_repository.save_synchronously(execution)
 
     def _fail_running_node_executions(self, *, error_message: str) -> None:
+        """Fail running and retrying nodes on run failure, releasing each batch only after its save succeeds."""
         for tool_layer in self._workflow_tool_layers.values():
             tool_layer._fail_running_node_executions(error_message=error_message)
         now = naive_utc_now()
         unfinished = []
-        for execution in self._node_execution_cache.values():
+        for execution in self._history.pending.values():
             if execution.status in (WorkflowNodeExecutionStatus.RUNNING, WorkflowNodeExecutionStatus.RETRY):
                 execution.status = WorkflowNodeExecutionStatus.FAILED
                 execution.error = error_message
@@ -540,6 +605,8 @@ class WorkflowPersistenceLayer(Layer):
                 execution.elapsed_time = max((now - execution.created_at).total_seconds(), 0.0)
                 unfinished.append(execution)
         self._workflow_node_execution_repository.save_many(unfinished)
+        for execution in unfinished:
+            self._history.record(execution)
 
     def _emit_workflow_trace(self, execution: WorkflowExecution) -> None:
         if self._trace_scope is None:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+import weakref
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -64,6 +65,7 @@ from graphon.nodes.start.entities import StartNodeData
 from graphon.nodes.start.start_node import StartNode
 from graphon.runtime import ReadOnlyRuntimeStateWrapper, RuntimeState, VariablePool
 from graphon.runtime.execution import ROOT_FRAME_ID
+from graphon.variables.segments import ObjectSegment
 from graphon.variables.variables import Variable
 from models import Account, WorkflowRun
 from models.enums import WorkflowRunTriggeredFrom
@@ -285,6 +287,130 @@ class TestInspectorPublishing:
 
 class TestPersistenceLayerCases:
     @staticmethod
+    @pytest.mark.parametrize(
+        ("event_type", "status", "fields"),
+        [
+            (NodeRunSucceededEvent, WorkflowNodeExecutionStatus.SUCCEEDED, {}),
+            (NodeRunFailedEvent, WorkflowNodeExecutionStatus.FAILED, {"error": "failed"}),
+            (NodeRunExceptionEvent, WorkflowNodeExecutionStatus.EXCEPTION, {"error": "handled"}),
+        ],
+    )
+    def test_terminal_write_releases_the_payload_while_the_run_is_still_active(event_type, status, fields) -> None:
+        indices = {f"exec-{i}": i + 1 for i in range(4)}
+        layer, _, repo, _ = _make_layer(node_run_indices=indices)
+        layer.on_event(GraphRunStartedEvent())
+        started_at = _naive_utc_now()
+        for execution_id in indices:
+            node = {"id": execution_id, "node_id": execution_id, "node_type": BuiltinNodeTypes.CODE}
+            layer.on_event(NodeRunStartedEvent(**node, node_title="Code", start_at=started_at))
+            layer.on_event(
+                event_type(
+                    **node,
+                    start_at=started_at,
+                    node_run_result=NodeRunResult(
+                        status=status, outputs={"records": ObjectSegment(value={"rows": [1, 2]})}
+                    ),
+                    **fields,
+                )
+            )
+
+        # An asynchronous repository can keep the full records until serialization.
+        assert len(repo.saved_exec_data) == len(indices)
+        payloads = []
+        for _ in indices:
+            stored = repo.saved_exec_data.pop()
+            assert isinstance(stored, WorkflowNodeExecution)
+            assert stored.status == status
+            assert stored.outputs is not None
+            assert stored.outputs["records"].value == {"rows": [1, 2]}
+            payloads.append(weakref.ref(stored.outputs["records"]))
+            del stored
+        repo.saved.clear()
+        assert all(ref() is None for ref in payloads)
+
+    @staticmethod
+    def test_failed_write_keeps_the_execution_for_a_second_attempt(monkeypatch: pytest.MonkeyPatch) -> None:
+        layer, _, repo, _ = _make_layer(node_run_indices={"exec": 1})
+        layer.on_event(GraphRunStartedEvent())
+        started_at = _naive_utc_now()
+        layer.on_event(
+            NodeRunStartedEvent(
+                id="exec", node_id="node", node_type=BuiltinNodeTypes.CODE, node_title="Code", start_at=started_at
+            )
+        )
+        result = NodeRunSucceededEvent(
+            id="exec",
+            node_id="node",
+            node_type=BuiltinNodeTypes.CODE,
+            start_at=started_at,
+            node_run_result=NodeRunResult(status=WorkflowNodeExecutionStatus.SUCCEEDED, outputs={"value": 42}),
+        )
+
+        def reject_write(_execution: WorkflowNodeExecution) -> None:
+            raise RuntimeError("write failed")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(repo, "save_with_execution_data", reject_write)
+            with pytest.raises(RuntimeError, match="write failed"):
+                layer.on_event(result)
+        layer.on_event(result)
+
+        (stored,) = repo.saved_exec_data
+        assert isinstance(stored, WorkflowNodeExecution)
+        assert stored.outputs == {"value": 42}
+        assert stored.created_at == started_at
+
+    @staticmethod
+    def test_resume_reuses_root_and_tool_row_ids_without_retaining_completed_outputs(
+        sqlite_session_factory: sessionmaker[Session],
+    ) -> None:
+        layer = _make_sql_layer(sqlite_session_factory, node_run_indices={"exec": 7})
+        source = _tool_source()
+        started_at = _naive_utc_now()
+        completed = WorkflowNodeExecution(
+            id="row-id",
+            node_execution_id="exec",
+            workflow_id="workflow-id",
+            workflow_execution_id="run-id",
+            index=7,
+            node_id="node",
+            node_type=BuiltinNodeTypes.CODE,
+            title="Code",
+            status=WorkflowNodeExecutionStatus.SUCCEEDED,
+            created_at=started_at,
+            outputs={"records": ObjectSegment(value={"rows": [1, 2]})},
+        )
+        tool_record = completed.model_copy(deep=True, update={"id": "tool-row-id", "workflow_id": source.workflow_id})
+        assert completed.outputs is not None
+        assert tool_record.outputs is not None
+        root_payload = weakref.ref(completed.outputs["records"])
+        tool_payload = weakref.ref(tool_record.outputs["records"])
+        layer.set_node_execution_history([completed])
+        layer.set_node_execution_history([tool_record], source=source)
+        del completed, tool_record
+        assert root_payload() is None
+        assert tool_payload() is None
+
+        layer.on_event(GraphRunStartedEvent(reason=WorkflowStartReason.RESUMPTION))
+        start = NodeRunStartedEvent(
+            id="exec",
+            node_id="node",
+            node_type=BuiltinNodeTypes.CODE,
+            node_title="Code",
+            start_at=started_at + timedelta(seconds=2),
+        )
+        layer.on_event(start)
+        listen = layer.create_workflow_tool_event_listener(source, "workflow-id", "caller-exec")
+        listen(start.model_copy(deep=True))
+
+        with sqlite_session_factory() as session:
+            rows = {
+                row.app_id: (row.id, row.created_at, row.index)
+                for row in session.scalars(select(WorkflowNodeExecutionModel))
+            }
+            assert rows == {"caller-app": ("row-id", started_at, 7), source.app_id: ("tool-row-id", started_at, 7)}
+
+    @staticmethod
     def test_tool_trace_identity_survives_start_pause_and_resume():
         layer, _, node_repo, _ = _make_layer(node_run_indices={"tool-exec": 1})
         layer.on_event(GraphRunStartedEvent())
@@ -441,14 +567,14 @@ class TestPersistenceLayerCases:
         layer.on_event(GraphRunPausedEvent(outputs={}, reasons=[]))
 
         resumed = _make_sql_layer(sqlite_session_factory, node_run_indices={"loop-exec": 1})
-        resume_listener = resumed.create_workflow_tool_event_listener(
-            _tool_source(),
-            "workflow-id",
-            "caller-exec",
-            node_executions=resumed._workflow_node_execution_repository.for_workflow_tool(
-                "source-app"
-            ).get_by_workflow_execution("run-id"),
+        source = _tool_source()
+        resumed.set_node_execution_history(
+            resumed._workflow_node_execution_repository.for_workflow_tool(source.app_id).get_by_workflow_execution(
+                "run-id"
+            ),
+            source=source,
         )
+        resume_listener = resumed.create_workflow_tool_event_listener(source, "workflow-id", "caller-exec")
         resumed.on_graph_start()
         resumed.on_event(GraphRunStartedEvent(reason=WorkflowStartReason.RESUMPTION))
         resume_listener(
@@ -507,14 +633,13 @@ class TestPersistenceLayerCases:
         resumed.set_node_execution_history(
             resumed._workflow_node_execution_repository.get_by_workflow_execution("run-id")
         )
-        resume_listener = resumed.create_workflow_tool_event_listener(
-            source,
-            "workflow-id",
-            "caller-exec",
-            node_executions=resumed._workflow_node_execution_repository.for_workflow_tool(
-                source.app_id
-            ).get_by_workflow_execution("run-id"),
+        resumed.set_node_execution_history(
+            resumed._workflow_node_execution_repository.for_workflow_tool(source.app_id).get_by_workflow_execution(
+                "run-id"
+            ),
+            source=source,
         )
+        resume_listener = resumed.create_workflow_tool_event_listener(source, "workflow-id", "caller-exec")
         resumed.on_event(GraphRunStartedEvent(reason=WorkflowStartReason.RESUMPTION))
         resume_listener(
             NodeRunSucceededEvent(
@@ -926,7 +1051,7 @@ class TestPersistenceLayerCases:
                 title="Start",
                 created_at=_naive_utc_now(),
             )
-            layer._node_execution_cache[running.id] = running
+            layer.set_node_execution_history([running])
 
             layer.on_event(GraphRunFailedEvent(error="boom", exceptions_count=1))
 
@@ -1189,7 +1314,7 @@ class TestPersistenceLayerCases:
             )
             layer.on_event(start_event)
 
-            domain_execution = layer._node_execution_cache["exec"]
+            domain_execution = layer._get_node_execution("exec")
             domain_execution.inputs = {"old": True}
 
             result = NodeRunResult(
@@ -1250,9 +1375,11 @@ class TestPersistenceLayerCases:
                 )
             )
 
-            assert layer._node_execution_cache["exec"].process_data["workflow_agent_binding_id"] == "workflow-binding-1"
-            assert layer._node_execution_cache["exec"].process_data["workflow_tool_invocation_id"] == "tool-call-1"
-            assert node_repo.saved_exec_data == [layer._node_execution_cache["exec"]]
+            execution = layer._get_node_execution("exec")
+            assert execution.process_data is not None
+            assert execution.process_data["workflow_agent_binding_id"] == "workflow-binding-1"
+            assert execution.process_data["workflow_tool_invocation_id"] == "tool-call-1"
+            assert node_repo.saved_exec_data == [execution]
 
         def test_get_node_execution_raises_for_missing(self):
             layer, _, _, _ = _make_layer()
