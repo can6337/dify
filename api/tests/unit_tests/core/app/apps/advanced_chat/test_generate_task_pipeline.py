@@ -9,7 +9,6 @@ from unittest import mock
 import pytest
 from dify_trace_sdk.emitter import TraceScope
 from dify_trace_sdk.events import MessageCompleted, TraceCorrelation, TraceEvent
-from pytest_mock import MockerFixture
 from sqlalchemy import event as sqlalchemy_event
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
@@ -61,7 +60,6 @@ from core.app.entities.task_entities import (
     ReasoningChunkStreamResponse,
     StreamEvent,
     WorkflowFinishStreamResponse,
-    WorkflowTaskState,
 )
 from core.base.tts.app_generator_tts_publisher import AudioTrunk
 from core.moderation.base import ModerationAction, ModerationOutputsResult
@@ -77,6 +75,7 @@ from graphon.runtime import RuntimeState, VariablePool
 from libs.datetime_utils import naive_utc_now
 from models.enums import CreatorUserRole, MessageStatus, WorkflowRunTriggeredFrom
 from models.execution_extra_content import HumanInputContent
+from models.human_input import HumanInputForm
 from models.model import AppMode, EndUser, Message, MessageFile
 from models.workflow import WorkflowRun
 from models.workflow import WorkflowType as ModelWorkflowType
@@ -203,13 +202,17 @@ def test_persist_human_input_extra_content_skips_when_existing(sqlite_session: S
     assert [content.id for content in contents] == [existing.id]
 
 
-@pytest.mark.parametrize("stop_after_pause", [False, True])
-def test_handle_workflow_paused_event_does_not_overwrite_a_concurrent_stop(
+# spec: workflow-execution/a-chatflow-saves-its-partial-reply-before-showing-the-form
+def test_chatflow_saves_before_showing_the_form_and_respects_a_concurrent_stop(
     sqlite_session: Session,
     sqlite_session_factory: sessionmaker[Session],
-    stop_after_pause: bool,
-    mocker: MockerFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """A client can act on the first form without draining the rest of the stream."""
+    message = _persist_message(sqlite_session, message_id="message-1")
+    message.app_id = "app-1"
+    message.status = MessageStatus.NORMAL
+    message.workflow_run_id = "run-1"
     run = WorkflowRun(
         id="run-1",
         tenant_id="tenant-1",
@@ -223,27 +226,24 @@ def test_handle_workflow_paused_event_does_not_overwrite_a_concurrent_stop(
         created_by_role=CreatorUserRole.END_USER,
         created_by="user-1",
     )
-    sqlite_session.add(run)
+    form = HumanInputForm(
+        id="form-1",
+        tenant_id=run.tenant_id,
+        app_id=run.app_id,
+        workflow_run_id=run.id,
+        node_id="node-1",
+        form_definition='{"display_in_ui": true}',
+        rendered_content="Approve",
+        expiration_time=datetime(2099, 1, 1),
+    )
+    sqlite_session.add_all([run, form])
     sqlite_session.commit()
     pipeline = _build_message_pipeline(_build_generate_entity(), MessageStatus.NORMAL, "")
-    pipeline._workflow_run_id = "run-1"
-    pipeline._workflow_response_converter = mock.Mock()
-    pipeline._workflow_response_converter.workflow_pause_to_stream_response.return_value = ["pause"]
-    pipeline._ensure_graph_runtime_initialized = mock.Mock(
-        return_value=SimpleNamespace(
-            total_tokens=0,
-            node_run_steps=0,
-        ),
+    pipeline._graph_runtime_state = RuntimeState(
+        workflow_id="workflow-1",
+        variable_pool=build_test_variable_pool(variables=build_system_variables(workflow_execution_id="run-1")),
+        start_at=0.0,
     )
-    pipeline._save_message = lambda **kwargs: None
-    message = _message(status=MessageStatus.NORMAL)
-    pipeline._get_message = mock.Mock(return_value=message)
-    persist_content = mocker.patch.object(pipeline, "_persist_human_input_extra_content")
-    pipeline._base_task_pipeline = mock.Mock()
-    pipeline._base_task_pipeline.handle_output_moderation_when_task_finished.return_value = None
-    pipeline._base_task_pipeline.queue_manager = mock.Mock()
-    pipeline._task_state = WorkflowTaskState()
-    pipeline._message_saved_on_pause = False
 
     reason = HumanInputRequired(
         form_id="form-1",
@@ -256,15 +256,30 @@ def test_handle_workflow_paused_event_does_not_overwrite_a_concurrent_stop(
     )
     event = QueueWorkflowPausedEvent(reasons=[reason], outputs={}, paused_nodes=["node-1"])
 
-    events = pipeline._handle_workflow_paused_event(event)
-    assert next(events) == "pause"
-    if stop_after_pause:
-        repository = DifyAPISQLAlchemyWorkflowRunRepository(sqlite_session_factory)
-        repository.stop_paused_workflow_task(tenant_id="tenant-1", app_id="app-1", task_id="task-1", owner=None)
-    assert list(events) == []
+    queued = [
+        WorkflowQueueMessage(task_id="task-1", app_mode=AppMode.ADVANCED_CHAT, event=item)
+        for item in (QueueWorkflowStartedEvent(), QueueTextChunkEvent(text="before"), event)
+    ]
+    queue = pipeline._base_task_pipeline.queue_manager
+    monkeypatch.setattr(queue, "listen", lambda: iter(queued), raising=False)
+    monkeypatch.setattr(queue, "publish", lambda *_args: None, raising=False)
 
-    persist_content.assert_called_once_with(form_id="form-1")
-    assert message.status == (MessageStatus.NORMAL if stop_after_pause else MessageStatus.PAUSED)
+    events = pipeline._process_stream_response()
+    assert next(events).event == StreamEvent.WORKFLOW_STARTED
+    assert next(events).event == StreamEvent.MESSAGE
+    assert isinstance(next(events), HumanInputRequiredResponse)
+    with sqlite_session_factory() as session:
+        paused = session.get_one(Message, "message-1")
+        assert paused.answer == "before"
+        assert paused.status == MessageStatus.PAUSED
+        assert session.scalar(select(HumanInputContent.form_id)) == "form-1"
+
+    repository = DifyAPISQLAlchemyWorkflowRunRepository(sqlite_session_factory)
+    repository.stop_paused_workflow_task(tenant_id="tenant-1", app_id="app-1", task_id="task-1", owner=None)
+    assert [response.event for response in events] == [StreamEvent.WORKFLOW_PAUSED]
+    sqlite_session.refresh(message)
+    assert message.status == MessageStatus.NORMAL
+    assert message.answer == "before"
 
 
 def test_resume_appends_chunks_to_paused_answer(unbound_session: Session) -> None:
@@ -526,8 +541,11 @@ def test_pause_flushes_moderation_tail_before_delivery_and_restores_the_saved_an
     if prefix:
         list(pipeline._handle_text_chunk_event(QueueTextChunkEvent(text=prefix)))
     assert list(pipeline._handle_text_chunk_event(QueueTextChunkEvent(text=tail))) == []
-    responses = list(pipeline._handle_workflow_paused_event(QueueWorkflowPausedEvent(reasons=[], outputs={})))
-    assert [response.event for response in responses] == [delivery_event, StreamEvent.WORKFLOW_PAUSED]
+    responses = pipeline._handle_workflow_paused_event(QueueWorkflowPausedEvent(reasons=[], outputs={}))
+    assert next(responses).event == delivery_event
+    paused = pipeline._to_blocking_response(responses)
+    assert isinstance(paused, AdvancedChatPausedBlockingResponse)
+    assert paused.data.answer == expected
     assert pipeline._base_task_pipeline.output_moderation_handler is None
     assert checked == ([prefix] if prefix else []) + [tail]
     sqlite_session.expire_all()
@@ -537,6 +555,7 @@ def test_pause_flushes_moderation_tail_before_delivery_and_restores_the_saved_an
     assert saved.answer == expected
     resumed = _make_pipeline(message=MessageSnapshot.from_message(saved))
     assert resumed._task_state.answer == expected
+    assert list(responses) == []
 
 
 class _RecordingTTSPublisher:

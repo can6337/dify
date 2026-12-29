@@ -722,7 +722,11 @@ class AdvancedChatAppGenerateTaskPipeline(GraphRuntimeStateSupport):
         queue_message: WorkflowQueueMessage | MessageQueueMessage | None = None,
         **kwargs,
     ) -> Generator[StreamResponse]:
-        """Flush checked output before pause delivery and persistence, without completing the message trace."""
+        """Commit checked output before exposing the first form or pause response.
+
+        A client can resume immediately or stop reading at the pause. Leave the
+        message trace open and never write the old answer after yielding the form.
+        """
         validated_state = self._ensure_graph_runtime_initialized()
         yield from self._flush_output_moderation(tts_publisher=tts_publisher, queue_message=queue_message)
         responses = self._workflow_response_converter.workflow_pause_to_stream_response(
@@ -733,12 +737,6 @@ class AdvancedChatAppGenerateTaskPipeline(GraphRuntimeStateSupport):
         for reason in event.reasons:
             if isinstance(reason, HumanInputRequired):
                 self._persist_human_input_extra_content(form_id=reason.form_id)
-        yield from responses
-        resolved_state: RuntimeState | None = None
-        try:
-            resolved_state = self._ensure_graph_runtime_initialized()
-        except ValueError:
-            resolved_state = None
 
         with self._database_session() as session:
             # Serialize the message's pause state with durable stop on the run.
@@ -751,12 +749,13 @@ class AdvancedChatAppGenerateTaskPipeline(GraphRuntimeStateSupport):
                 )
                 .with_for_update()
             )
-            self._save_message(session=session, graph_runtime_state=resolved_state)
+            self._save_message(session=session, graph_runtime_state=validated_state)
             message = self._get_message(session=session)
             if message is not None and workflow_run_status == WorkflowExecutionStatus.PAUSED:
                 message.status = MessageStatus.PAUSED
-            self._message_saved_on_pause = True
+        self._message_saved_on_pause = True
         self._base_task_pipeline.queue_manager.publish(QueueAdvancedChatMessageEndEvent(), PublishFrom.TASK_PIPELINE)
+        yield from responses
 
     def _handle_workflow_failed_event(
         self,
