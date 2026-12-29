@@ -8,6 +8,7 @@ from pydantic import Field
 
 from core.app.app_config.common.parameters_mapping import AppParametersDict, get_parameters_from_feature_dict
 from core.app.apps.agent_app.errors import AgentAppGeneratorError, AgentAppNotPublishedError
+from core.tools.entities.tool_entities import fallback_tool_icon
 from services.auth.api_key_contracts import ServiceApiCredential
 from services.end_user_connections.errors import ConnectionError
 from services.end_user_connections.revision import ConnectionRevisions
@@ -160,9 +161,6 @@ def require_service_api_end_user_workflow_access(graph: Mapping[str, Any]) -> No
         raise ServiceApiEndUserAuthError(
             "Service API end-user access is unavailable for apps that require EndUser authentication."
         )
-
-
-_API_TOOL_FALLBACK_ICON = {"background": "#252525", "content": "\ud83d\ude01"}
 
 
 class AppDefinitionQueryService:
@@ -356,7 +354,7 @@ class AppDefinitionQueryService:
                         raise ValueError("API tool provider not found")
                     tool_icons[tool.tool_name] = json.loads(tool.provider_icon)
                 except (TypeError, ValueError):
-                    tool_icons[tool.tool_name] = _API_TOOL_FALLBACK_ICON.copy()
+                    tool_icons[tool.tool_name] = fallback_tool_icon()
 
         return tool_icons
 

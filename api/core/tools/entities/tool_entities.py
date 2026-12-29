@@ -42,6 +42,11 @@ class EmojiIconDict(TypedDict):
 emoji_icon_adapter: TypeAdapter[EmojiIconDict] = TypeAdapter(EmojiIconDict)
 
 
+def fallback_tool_icon() -> EmojiIconDict:
+    """Return a fresh icon with a single Unicode character for UTF-8 event streams."""
+    return {"background": "#252525", "content": "😁"}
+
+
 class ToolLabelEnum(StrEnum):
     SEARCH = "search"
     IMAGE = "image"

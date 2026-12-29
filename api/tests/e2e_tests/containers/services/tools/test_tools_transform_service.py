@@ -182,8 +182,7 @@ class TestToolTransformService:
         assert result is not None
         assert isinstance(result, dict)
         assert result["background"] == "#252525"
-        # Note: emoji characters may be represented as Unicode escape sequences
-        assert result["content"] == "😁" or result["content"] == "\ud83d\ude01"
+        assert result["content"] == "😁"
 
     def test_get_tool_provider_icon_url_workflow_success(
         self, db_session_with_containers: Session, mock_external_service_dependencies

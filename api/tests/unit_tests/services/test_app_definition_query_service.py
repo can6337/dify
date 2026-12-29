@@ -206,7 +206,7 @@ def test_get_tool_icons_falls_back_for_unavailable_api_icon(provider_icon: str |
     service, definitions = _service()
     definitions.get_tool_icon_sources.return_value = (AppToolIconSource("api", "provider-1", "weather", provider_icon),)
 
-    assert service.get_tool_icons("app-1") == {"weather": {"background": "#252525", "content": "\ud83d\ude01"}}
+    assert service.get_tool_icons("app-1") == {"weather": {"background": "#252525", "content": "😁"}}
 
 
 def test_get_tool_icons_keeps_last_icon_for_duplicate_tool_name() -> None:

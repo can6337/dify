@@ -1344,8 +1344,9 @@ def test_generate_tool_icon_urls_missing_workflow_and_api_use_default(
     tool_database.session.commit()
     monkeypatch.setattr("core.tools.tool_manager.db", tool_database)
 
-    assert ToolManager.generate_workflow_tool_icon_url(tenant_id, workflow_provider_id)["background"] == "#252525"
-    assert ToolManager.generate_api_tool_icon_url(tenant_id, api_provider_id)["background"] == "#252525"
+    expected = {"background": "#252525", "content": "😁"}
+    assert ToolManager.generate_workflow_tool_icon_url(tenant_id, workflow_provider_id) == expected
+    assert ToolManager.generate_api_tool_icon_url(tenant_id, api_provider_id) == expected
 
 
 def test_get_tool_icon_for_builtin_provider_variants():
@@ -1379,7 +1380,7 @@ def test_get_tool_icon_plugin_error_returns_default():
     with patch.object(ToolManager, "get_plugin_provider", return_value=plugin_provider):
         with patch.object(ToolManager, "generate_plugin_tool_icon_url", side_effect=RuntimeError("fail")):
             icon = ToolManager.get_tool_icon("tenant-1", ToolProviderType.PLUGIN, "plugin-provider")
-            assert icon["background"] == "#252525"
+            assert icon == {"background": "#252525", "content": "😁"}
 
 
 def test_get_tool_icon_invalid_provider_type_raises():

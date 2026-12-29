@@ -462,7 +462,7 @@ class TestGetToolProviderIconUrl:
         [
             ("api", '{"background": "#fff", "content": "A"}', {"background": "#fff", "content": "A"}),
             ("api", {"background": "#000", "content": "B"}, {"background": "#000", "content": "B"}),
-            ("api", "not-json", {"background": "#252525", "content": "\ud83d\ude01"}),
+            ("api", "not-json", {"background": "#252525", "content": "😁"}),
             ("workflow", {"background": "#123", "content": "W"}, {"background": "#123", "content": "W"}),
             ("mcp", "icon-value", "icon-value"),
             ("unknown", "i", ""),

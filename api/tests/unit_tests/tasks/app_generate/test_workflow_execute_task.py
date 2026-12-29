@@ -60,6 +60,8 @@ from core.logging.context import (
     task_logging_context,
     use_logging_context,
 )
+from core.tools.entities.tool_entities import ToolProviderType
+from core.tools.tool_manager import ToolManager
 from core.workflow.system_variables import build_system_variables
 from enums import DeploymentEdition
 from enums.creator import CreatorUserRole
@@ -741,6 +743,25 @@ def test_terminal_event_ends_stream_without_synthetic_events(
 
     assert [json.loads(payload) for payload in response_publisher.attempts] == events
     assert response_publisher.topics == [(AppMode.ADVANCED_CHAT, run_id)]
+
+
+# spec: workflow-execution/missing-tool-icons-keep-the-event-stream-open
+def test_missing_workflow_tool_icon_preserves_stream(
+    sqlite_engine: Engine, monkeypatch: pytest.MonkeyPatch, response_publisher: _ResponsePublisher
+) -> None:
+    """A missing provider must leave the tool event and subsequent pause readable by the client."""
+    monkeypatch.setattr("core.tools.tool_manager.db", _DatabaseStub(engine=sqlite_engine))
+    icon = ToolManager.get_tool_icon(str(uuid.uuid4()), ToolProviderType.WORKFLOW, str(uuid.uuid4()))
+    events = [{"event": "node_started", "data": {"extras": {"icon": icon}}}, {"event": "workflow_paused"}]
+
+    _publish_streaming_response(
+        iter(events), uuid.uuid4(), AppMode.ADVANCED_CHAT, "workflow-id", {}, WorkflowStartReason.INITIAL
+    )
+
+    assert [json.loads(payload.decode("utf-8")) for payload in response_publisher.attempts] == [
+        {"event": "node_started", "data": {"extras": {"icon": {"background": "#252525", "content": "😁"}}}},
+        {"event": "workflow_paused"},
+    ]
 
 
 @pytest.mark.parametrize("command", ["XADD", "SPUBLISH"])

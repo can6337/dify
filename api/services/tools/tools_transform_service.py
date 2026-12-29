@@ -23,6 +23,7 @@ from core.tools.entities.tool_entities import (
     ToolParameter,
     ToolProviderType,
     emoji_icon_adapter,
+    fallback_tool_icon,
 )
 from core.tools.mcp_tool.tool import schema_accepts_multiple_types
 from core.tools.plugin_tool.provider import PluginToolProviderController
@@ -56,12 +57,12 @@ class ToolTransformService:
                 return str(url_prefix / "builtin" / provider_name / "icon")
             case ToolProviderType.API | ToolProviderType.WORKFLOW:
                 try:
-                    if isinstance(icon, str):
-                        parsed = emoji_icon_adapter.validate_json(icon)
-                        return {"background": parsed["background"], "content": parsed["content"]}
-                    return {"background": icon["background"], "content": icon["content"]}
+                    if not isinstance(icon, str):
+                        return {"background": icon["background"], "content": icon["content"]}
+                    parsed = emoji_icon_adapter.validate_json(icon)
                 except (ValueError, KeyError):
-                    return {"background": "#252525", "content": "\ud83d\ude01"}
+                    parsed = fallback_tool_icon()
+                return {"background": parsed["background"], "content": parsed["content"]}
             case ToolProviderType.MCP:
                 if isinstance(icon, Mapping):
                     return {"background": icon.get("background", ""), "content": icon.get("content", "")}

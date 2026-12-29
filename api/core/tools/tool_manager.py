@@ -41,6 +41,7 @@ from core.tools.entities.tool_entities import (
     ToolParameter,
     ToolProviderType,
     emoji_icon_adapter,
+    fallback_tool_icon,
 )
 from core.tools.errors import BuiltinToolNotFoundError, ToolNotFoundError, ToolProviderNotFoundError
 from core.tools.mcp_tool.provider import MCPToolProviderController
@@ -966,7 +967,7 @@ class ToolManager:
         try:
             icon = emoji_icon_adapter.validate_json(provider_obj.icon)
         except Exception:
-            icon = {"background": "#252525", "content": "\ud83d\ude01"}
+            icon = fallback_tool_icon()
 
         # add tool labels
         labels = ToolLabelManager.get_tool_labels(controller)
@@ -1031,7 +1032,7 @@ class ToolManager:
                 icon = emoji_icon_adapter.validate_json(workflow_provider.icon)
                 return icon
         except Exception:
-            return {"background": "#252525", "content": "\ud83d\ude01"}
+            return fallback_tool_icon()
 
     @classmethod
     def generate_api_tool_icon_url(cls, tenant_id: str, provider_id: str) -> EmojiIconDict:
@@ -1051,7 +1052,7 @@ class ToolManager:
                 icon = emoji_icon_adapter.validate_json(api_provider.icon)
                 return icon
         except Exception:
-            return {"background": "#252525", "content": "\ud83d\ude01"}
+            return fallback_tool_icon()
 
     @classmethod
     def generate_mcp_tool_icon_url(cls, tenant_id: str, provider_id: str) -> EmojiIconDict | str:
@@ -1066,7 +1067,7 @@ class ToolManager:
                 except ValueError as caught_error:
                     raise ToolProviderNotFoundError(f"mcp provider {provider_id} not found") from caught_error
         except Exception:
-            return {"background": "#252525", "content": "\ud83d\ude01"}
+            return fallback_tool_icon()
 
     @classmethod
     def get_tool_icon(
@@ -1090,7 +1091,7 @@ class ToolManager:
                     try:
                         return cls.generate_plugin_tool_icon_url(tenant_id, provider.entity.identity.icon)
                     except Exception:
-                        return {"background": "#252525", "content": "\ud83d\ude01"}
+                        return fallback_tool_icon()
                 return cls.generate_builtin_tool_icon_url(provider_id)
             case ToolProviderType.API:
                 return cls.generate_api_tool_icon_url(tenant_id, provider_id)
@@ -1101,7 +1102,7 @@ class ToolManager:
                 try:
                     return cls.generate_plugin_tool_icon_url(tenant_id, provider.entity.identity.icon)
                 except Exception:
-                    return {"background": "#252525", "content": "\ud83d\ude01"}
+                    return fallback_tool_icon()
             case ToolProviderType.MCP:
                 return cls.generate_mcp_tool_icon_url(tenant_id, provider_id)
             case ToolProviderType.APP | ToolProviderType.DATASET_RETRIEVAL:

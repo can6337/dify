@@ -67,6 +67,12 @@ Standard Workflow runs SHALL execute statelessly without conversation history or
 
 Workflow streams SHALL hide internal node I/O on Web App, Explore, and OpenAPI and preserve the supplied details on Debugger and Service API. Credential masking SHALL apply independently of stream visibility.
 
+#### Scenario: Missing tool icons keep the event stream open
+
+- **GIVEN** a Chatflow with a Workflow Tool whose provider icon is unavailable
+- **WHEN** the tool starts and the workflow pauses for user input
+- **THEN** the client receives a UTF-8 `node_started` event with the default tool icon followed by `workflow_paused`
+
 #### Scenario: Node retry details follow stream visibility
 
 - **GIVEN** a node retry with inputs, process data, outputs, an error, execution metadata, and files
