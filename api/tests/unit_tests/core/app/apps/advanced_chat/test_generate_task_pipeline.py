@@ -22,6 +22,7 @@ from core.app.apps.advanced_chat.generate_task_pipeline import (
     MessageSnapshot,
     WorkflowSnapshot,
 )
+from core.app.apps.draft_variable_saver import NoopDraftVariableSaver
 from core.app.entities.app_invoke_entities import AdvancedChatAppGenerateEntity, InvokeFrom
 from core.app.entities.queue_entities import (
     QueueAdvancedChatMessageEndEvent,
@@ -38,6 +39,7 @@ from core.app.entities.queue_entities import (
     QueueMessageReplaceEvent,
     QueueNodeExceptionEvent,
     QueueNodeFailedEvent,
+    QueueNodeSucceededEvent,
     QueuePingEvent,
     QueueReasoningChunkEvent,
     QueueRetrieverResourcesEvent,
@@ -71,11 +73,11 @@ from core.workflow.nodes.human_input.entities import UserActionConfig
 from core.workflow.nodes.human_input.pause_reason import DifyHITLEventType, HumanInputRequired
 from core.workflow.system_variables import build_system_variables
 from graphon.enums import BuiltinNodeTypes, WorkflowExecutionStatus, WorkflowType
-from graphon.file import FileTransferMethod, FileType
+from graphon.file import FILE_MODEL_IDENTITY, FileTransferMethod, FileType
 from graphon.model_runtime.entities.llm_entities import LLMUsage
 from graphon.runtime import RuntimeState, VariablePool
 from libs.datetime_utils import naive_utc_now
-from models.enums import CreatorUserRole, MessageStatus, WorkflowRunTriggeredFrom
+from models.enums import CreatorUserRole, MessageFileBelongsTo, MessageStatus, WorkflowRunTriggeredFrom
 from models.execution_extra_content import HumanInputContent
 from models.model import AppMode, EndUser, Message, MessageFile
 from models.workflow import WorkflowRun
@@ -267,15 +269,17 @@ def test_handle_workflow_paused_event_does_not_overwrite_a_concurrent_stop(
     assert message.status == (MessageStatus.NORMAL if stop_after_pause else MessageStatus.PAUSED)
 
 
-def test_resume_appends_chunks_to_paused_answer(unbound_session: Session) -> None:
-    pipeline = _build_message_pipeline(_build_generate_entity(), message_status=MessageStatus.PAUSED, answer="before")
-
-    stored_message = _message(status=MessageStatus.PAUSED, answer="before")
-    pipeline._get_message = mock.Mock(return_value=stored_message)
-    pipeline._recorded_files = []
+def test_resume_appends_chunks_to_paused_answer(sqlite_session: Session) -> None:
+    """A resumed turn emits only new chunks and persists the full answer in its original row."""
+    stored_message = _persist_message(sqlite_session)
+    stored_message.answer = "before"
+    sqlite_session.commit()
+    pipeline = _make_pipeline(MessageSnapshot.from_message(stored_message))
 
     responses = list(pipeline._handle_text_chunk_event(QueueTextChunkEvent(text="after")))
-    pipeline._save_message(session=unbound_session)
+    pipeline._save_message(session=sqlite_session)
+    sqlite_session.commit()
+    sqlite_session.refresh(stored_message)
 
     assert [(response.event, response.answer) for response in responses] == [(StreamEvent.MESSAGE, "after")]
     assert stored_message.answer == "beforeafter"
@@ -610,6 +614,128 @@ def test_completed_workflow_delivers_checked_answer_then_ends_the_stream(
     ]
     sqlite_session.refresh(message)
     assert message.answer == "hello"
+    assert message.status == MessageStatus.NORMAL
+
+
+def _complete_reply(message: Message, answer: str, *outputs: dict[str, object]) -> MessageEndStreamResponse:
+    """Deliver file outputs from the LLM and subsequent answers and return the committed terminal event."""
+    pipeline = _make_pipeline(MessageSnapshot.from_message(message))
+    pipeline._draft_var_saver_factory = lambda **_kwargs: NoopDraftVariableSaver()
+    pipeline._graph_runtime_state = RuntimeState(
+        workflow_id="workflow-id", variable_pool=build_test_variable_pool(), start_at=0.0
+    )
+    pipeline._workflow_response_converter.workflow_start_to_stream_response(
+        task_id="task", workflow_run_id="run-id", workflow_id="workflow-id", reason=QueueWorkflowStartedEvent().reason
+    )
+    list(pipeline._handle_text_chunk_event(QueueTextChunkEvent(text=answer)))
+    for index, file in enumerate(outputs):
+        event = QueueNodeSucceededEvent(
+            node_id=f"node-{index}",
+            node_execution_id=f"exec-{index}",
+            node_type=BuiltinNodeTypes.LLM if index == 0 else BuiltinNodeTypes.ANSWER,
+            start_at=naive_utc_now(),
+            outputs={"files": [{"dify_model_identity": FILE_MODEL_IDENTITY, **file}]},
+        )
+        list(pipeline._handle_node_succeeded_event(event))
+
+    responses = list(pipeline._handle_advanced_chat_message_end_event(QueueAdvancedChatMessageEndEvent()))
+    assert len(responses) == 1
+    end = responses[0]
+    assert isinstance(end, MessageEndStreamResponse)
+    return end
+
+
+# spec: workflow-execution/repeated-reply-files-produce-one-attachment
+def test_repeated_reply_file_keeps_each_link_but_saves_one_attachment(sqlite_session: Session) -> None:
+    """Two outputs for one file should share a card even if they carry different reference formats."""
+    message = _persist_message(sqlite_session)
+    message.status = MessageStatus.NORMAL
+    sqlite_session.commit()
+    output = {"type": FileType.DOCUMENT, "transfer_method": FileTransferMethod.TOOL_FILE, "remote_url": None}
+    end = _complete_reply(
+        message,
+        "[first](result.pdf) and [again](result.pdf)",
+        {**output, "reference": build_file_reference(record_id="result")},
+        {**output, "related_id": "result"},
+        {**output, "related_id": "another"},
+    )
+
+    assert len(end.files) == 2
+    assert end.files[1]["related_id"] == "another"
+    sqlite_session.refresh(message)
+    assert message.answer == "[first](result.pdf) and [again](result.pdf)"
+    saved = sqlite_session.scalars(select(MessageFile).where(MessageFile.message_id == message.id)).all()
+    assert sorted(file.upload_file_id for file in saved if file.upload_file_id) == ["another", "result"]
+
+
+# spec: workflow-execution/resumed-chatflows-retain-assistant-files
+def test_resumed_reply_includes_prior_assistant_files_once(sqlite_session: Session) -> None:
+    """Completing a paused turn includes both stages of the reply and saves only the new attachment."""
+    message = _persist_message(sqlite_session)
+    before = make_upload_file(tenant_id="tenant", name="before.txt")
+    question = make_upload_file(tenant_id="tenant", name="question.txt")
+    sqlite_session.add_all([before, question])
+    for upload, sender in ((question, MessageFileBelongsTo.USER), (before, MessageFileBelongsTo.ASSISTANT)):
+        sqlite_session.add(
+            MessageFile(
+                message_id=message.id,
+                type=FileType.DOCUMENT,
+                transfer_method=FileTransferMethod.LOCAL_FILE,
+                upload_file_id=upload.id,
+                belongs_to=sender,
+                created_by_role=CreatorUserRole.END_USER,
+                created_by="end-user",
+            )
+        )
+    sqlite_session.commit()
+    end = _complete_reply(
+        message,
+        "Here is the new image.",
+        {
+            "type": FileType.IMAGE,
+            "transfer_method": FileTransferMethod.REMOTE_URL,
+            "remote_url": "https://example.com/after.png",
+            "filename": "after.png",
+        },
+    )
+
+    assert [file["filename"] for file in end.files] == ["before.txt", "after.png"]
+    assert end.files[0]["related_id"] == before.id
+    assert f"/files/{before.id}/file-preview" in end.files[0]["url"]
+    saved = sqlite_session.scalars(select(MessageFile).where(MessageFile.message_id == message.id)).all()
+    assert len(saved) == 3
+    assert sum(file.upload_file_id == before.id for file in saved) == 1
+
+
+# spec: workflow-execution/unavailable-prior-attachments-do-not-block-a-resumed-reply
+def test_resumed_reply_keeps_remote_link_when_a_tool_file_is_missing(sqlite_session: Session) -> None:
+    """A missing generated file must not prevent a saved link from reaching the terminal event."""
+    message = _persist_message(sqlite_session)
+    url = "https://example.invalid/old.png"
+    for method, file_id, link in (
+        (FileTransferMethod.TOOL_FILE, "removed", None),
+        (FileTransferMethod.REMOTE_URL, None, url),
+    ):
+        sqlite_session.add(
+            MessageFile(
+                message_id=message.id,
+                type=FileType.IMAGE,
+                transfer_method=method,
+                upload_file_id=file_id,
+                url=link,
+                belongs_to=MessageFileBelongsTo.ASSISTANT,
+                created_by_role=CreatorUserRole.END_USER,
+                created_by="end-user",
+            )
+        )
+    sqlite_session.commit()
+
+    end = _complete_reply(message, "Done.")
+
+    assert [file["url"] for file in end.files] == [url]
+    assert end.files[0]["filename"] == "old.png"
+    sqlite_session.refresh(message)
+    assert message.answer == "Done."
     assert message.status == MessageStatus.NORMAL
 
 

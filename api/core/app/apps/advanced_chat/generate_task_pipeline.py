@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
 from threading import Thread
-from typing import Any
+from typing import Any, TypedDict
 
 from dify_trace_sdk.events import MessageCompleted
 from sqlalchemy import select, update
@@ -70,16 +70,19 @@ from core.app.entities.task_entities import (
     WorkflowPauseStreamResponse,
     WorkflowTaskState,
 )
+from core.app.file_access import DatabaseFileAccessController
 from core.app.task_pipeline.based_generate_task_pipeline import BasedGenerateTaskPipeline
 from core.app.task_pipeline.message_cycle_manager import MessageCycleManager
 from core.base.tts import AppGeneratorTTSPublisher
 from core.db.session_factory import session_factory
-from core.workflow.file_reference import resolve_file_record_id
+from core.workflow.file_reference import build_file_reference, resolve_file_record_id
 from core.workflow.nodes.human_input.pause_reason import HumanInputRequired
 from core.workflow.system_variables import build_system_variables
 from enums.creator import CreatorUserRole
+from factories import file_factory
+from factories.file_factory.remote import extract_filename
 from graphon.enums import WorkflowExecutionStatus
-from graphon.file import FileTransferMethod
+from graphon.file import File, FileTransferMethod, FileType
 from graphon.model_runtime.entities.llm_entities import LLMUsage
 from graphon.model_runtime.utils.encoders import jsonable_encoder
 from graphon.nodes import BuiltinNodeTypes
@@ -141,6 +144,16 @@ class MessageSnapshot:
             status=message.status,
             answer=message.answer,
         )
+
+
+class _SavedReplyFile(TypedDict):
+    """Fields needed to render a saved assistant file after releasing the message lock."""
+
+    id: str
+    type: FileType
+    transfer_method: FileTransferMethod
+    reference: str | None
+    url: str | None
 
 
 class AdvancedChatAppGenerateTaskPipeline(GraphRuntimeStateSupport):
@@ -210,6 +223,7 @@ class AdvancedChatAppGenerateTaskPipeline(GraphRuntimeStateSupport):
         self._message_created_at = int(message.created_at.timestamp())
         self._conversation_name_generate_thread: Thread | None = None
         self._recorded_files: list[Mapping[str, Any]] = []
+        self._prior_reply_files: tuple[_SavedReplyFile, ...] = ()
         self._workflow_run_id: str = ""
         self._draft_var_saver_factory = draft_var_saver_factory
         self._graph_runtime_state: RuntimeState | None = None
@@ -1079,16 +1093,79 @@ class AdvancedChatAppGenerateTaskPipeline(GraphRuntimeStateSupport):
         if self._conversation_name_generate_thread:
             logger.debug("Conversation name generation running as daemon thread")
 
+    def _saved_reply_files(self, session: Session) -> dict[tuple[str, str], _SavedReplyFile]:
+        """Snapshot only earlier assistant attachments while holding the message lock.
+
+        Keep the first reference for each file. Resolve metadata and fresh URLs after the transaction.
+        """
+        saved: dict[tuple[str, str], _SavedReplyFile] = {}
+        rows = session.scalars(
+            select(MessageFile)
+            .where(MessageFile.message_id == self._message_id, MessageFile.belongs_to == MessageFileBelongsTo.ASSISTANT)
+            .order_by(MessageFile.created_at)
+        )
+        for row in rows:
+            identity = row.upload_file_id or row.url
+            if identity:
+                saved.setdefault(
+                    (row.transfer_method, identity),
+                    {
+                        "id": row.id,
+                        "type": row.type,
+                        "transfer_method": row.transfer_method,
+                        "reference": build_file_reference(record_id=row.upload_file_id) if row.upload_file_id else None,
+                        "url": row.url,
+                    },
+                )
+        return saved
+
+    def _restore_reply_files(self) -> Generator[Mapping[str, Any]]:
+        """Render saved output files for the stream, leaving unavailable records out of the reply."""
+        if not self._prior_reply_files:
+            return
+        access_controller = DatabaseFileAccessController()
+        for mapping in self._prior_reply_files:
+            url = mapping["url"]
+            try:
+                if mapping["transfer_method"] == FileTransferMethod.REMOTE_URL and not mapping["reference"] and url:
+                    # Reuse the original link without contacting its host during a resume.
+                    file = File(
+                        file_id=mapping["id"],
+                        file_type=mapping["type"],
+                        transfer_method=FileTransferMethod.REMOTE_URL,
+                        remote_url=url,
+                        filename=extract_filename(url, content_disposition=None),
+                    )
+                else:
+                    file = file_factory.build_from_mapping(
+                        mapping=mapping,
+                        tenant_id=self._workflow_tenant_id,
+                        access_controller=access_controller,
+                    )
+                serialized = file.to_dict()
+            except ValueError:
+                logger.warning("Skipping unavailable assistant file %s for message %s", mapping["id"], self._message_id)
+            else:
+                yield serialized
+
     def _save_message(self, *, session: Session, graph_runtime_state: RuntimeState | None = None):
+        """Save the completed portion of a turn and only add files newly attached to this reply."""
         message = self._get_message(session=session, lock=True)
         if message is None:
             return
 
+        prior = self._saved_reply_files(session) if message.status == MessageStatus.PAUSED else {}
+        seen = set(prior)
         resolved_files = []
         for file in self._recorded_files:
             reference = file.get("reference") or file.get("related_id")
             file_id = resolve_file_record_id(reference if isinstance(reference, str) else None)
-            resolved_files.append((file, file_id))
+            identity = file_id or file.get("remote_url")
+            key = (file["transfer_method"], identity) if identity else None
+            if key is None or key not in seen:
+                resolved_files.append((file, file_id))
+                if key is not None:
+                    seen.add(key)
         answer_text = self._task_state.answer
         introduced_answer_file_ids = trusted_upload_file_ids(answer_text) - trusted_upload_file_ids(message.answer)
         locked_upload_files = lock_and_validate_owned_upload_files_in_session(
@@ -1158,6 +1235,8 @@ class AdvancedChatAppGenerateTaskPipeline(GraphRuntimeStateSupport):
                 )
             )
         session.add_all(message_files)
+        self._prior_reply_files = tuple(prior.values())
+        self._recorded_files = [file for file, _ in resolved_files]
 
     def _emit_message_trace(self) -> None:
         """Report the finished message once its records are committed."""
@@ -1172,10 +1251,7 @@ class AdvancedChatAppGenerateTaskPipeline(GraphRuntimeStateSupport):
             self._graph_runtime_state = candidate
 
     def _message_end_to_stream_response(self) -> MessageEndStreamResponse:
-        """
-        Message end to stream response.
-        :return:
-        """
+        """After the write completes, include both previous and current assistant files in the terminal event."""
         extras = self._task_state.metadata.model_dump()
 
         if self._task_state.metadata.annotation_reply:
@@ -1184,7 +1260,7 @@ class AdvancedChatAppGenerateTaskPipeline(GraphRuntimeStateSupport):
         return MessageEndStreamResponse(
             task_id=self._application_generate_entity.task_id,
             id=self._message_id,
-            files=self._recorded_files,
+            files=[*self._restore_reply_files(), *self._recorded_files],
             metadata=extras,
         )
 

@@ -111,6 +111,25 @@ Executed `Answer` nodes SHALL be non-terminal and directly concatenate rendered 
 - **WHEN** `If/Else` chooses `false` and parallel `Iteration` items `0`, `1`, and `2` complete out of order
 - **THEN** `Answer A` emits nothing, `Answer B` flushes its buffered output in template order once `false` is selected, and the parallel `Iteration` replies stream strictly in order `0, 1, 2`
 
+#### Scenario: Repeated reply files produce one attachment
+
+- **GIVEN** an LLM generates a file and an `Answer` node references the same file
+- **WHEN** the Chatflow completes the reply
+- **THEN** the stream and history contain one attachment for that file and preserve all references in the answer text
+
+#### Scenario: Resumed Chatflows retain assistant files
+
+- **GIVEN** an assistant reply with a file before a Human Input pause and a user attachment in the same turn
+- **WHEN** the Chatflow resumes and produces another assistant file
+- **THEN** the final `message_end.files` includes both assistant files, each once, and excludes the user's attachment
+- **AND** the earlier file remains a single entry in message history
+
+#### Scenario: Unavailable prior attachments do not block a resumed reply
+
+- **GIVEN** a paused reply with a remote link and a generated file that has since been removed
+- **WHEN** the Chatflow completes after the pause
+- **THEN** the final `message_end.files` preserves the link without fetching it again and omits the missing generated file
+
 ### Requirement: Short-circuit or replace Chatflow replies on moderation and annotation matches
 
 On a fresh Chatflow turn (excluding resumptions and targeted debug runs), input moderation MAY sanitize inputs in place or block execution with a preset reply without running the graph; if input moderation passes and an annotation reply matches, Chatflow SHALL return the annotation answer directly without running the graph. During execution, output moderation SHALL monitor streamed `Answer` content, replace flagged text, and stop execution when direct output is configured.
