@@ -94,19 +94,25 @@ class RerankModelRunner(BaseRerankRunner):
                 query, documents, score_threshold, top_n, query_type
             )
 
+        matches = [
+            result for result in rerank_result.docs if score_threshold is None or result.score >= score_threshold
+        ]
+        if not matches:
+            return []
+
+        representatives = [unique_documents[result.index] for result in matches]
+        sources = self._group_sources(documents, representatives)
         rerank_documents = []
-        for result in rerank_result.docs:
-            if score_threshold is None or result.score >= score_threshold:
-                representative = unique_documents[result.index]
-                for source_document in self._source_documents(representative, documents):
-                    rerank_document = source_document.model_copy(
-                        deep=True,
-                        update={
-                            "page_content": result.text,
-                            "metadata": {**source_document.metadata, "score": result.score},
-                        },
-                    )
-                    rerank_documents.append(rerank_document)
+        for result, group in zip(matches, sources, strict=True):
+            for source_document in group:
+                rerank_document = source_document.model_copy(
+                    deep=True,
+                    update={
+                        "page_content": result.text,
+                        "metadata": {**source_document.metadata, "score": result.score},
+                    },
+                )
+                rerank_documents.append(rerank_document)
 
         rerank_documents.sort(key=lambda x: x.metadata.get("score", 0.0), reverse=True)
         return rerank_documents[:top_n] if top_n else rerank_documents
@@ -119,29 +125,42 @@ class RerankModelRunner(BaseRerankRunner):
         return str(source_dataset_id) if source_dataset_id is not None else None
 
     @classmethod
-    def _source_documents(cls, representative: Document, documents: Sequence[Document]) -> list[Document]:
-        if representative.provider != "dify" or not representative.metadata.get("doc_id"):
-            return [representative]
+    def _group_sources(
+        cls, documents: Sequence[Document], representatives: Sequence[Document]
+    ) -> list[tuple[Document, ...]]:
+        """Group sources in the order of the model results that meet the cutoff.
 
-        doc_id = str(representative.metadata["doc_id"])
-        is_shared_attachment = representative.metadata.get("doc_type") == DocType.IMAGE
-        source_documents: list[Document] = []
-        source_dataset_ids: set[str | None] = set()
+        Representatives come from the same candidate list. Text is distinct per
+        dataset, while one image score applies to the first occurrence in each
+        source dataset. Preserve source order for ties and leave inputs unchanged.
+        """
+        matched_ids = {
+            str(document.metadata["doc_id"])
+            for document in representatives
+            if document.provider == "dify" and document.metadata.get("doc_id")
+        }
+        text_sources: dict[tuple[str | None, str], Document] = {}
+        image_sources: dict[str, dict[str | None, Document]] = {}
         for document in documents:
-            if (
-                document.provider != "dify"
-                or str(document.metadata.get("doc_id")) != doc_id
-                or (document.metadata.get("doc_type") == DocType.IMAGE) != is_shared_attachment
-            ):
-                continue
-            source_dataset_id = cls._source_dataset_id(document)
-            if not is_shared_attachment and source_dataset_id != cls._source_dataset_id(representative):
-                continue
-            if source_dataset_id in source_dataset_ids:
-                continue
-            source_dataset_ids.add(source_dataset_id)
-            source_documents.append(document)
-        return source_documents
+            if document.provider == "dify" and (doc_id := str(document.metadata.get("doc_id"))) in matched_ids:
+                dataset_id = cls._source_dataset_id(document)
+                if document.metadata.get("doc_type") == DocType.IMAGE:
+                    image_sources.setdefault(doc_id, {}).setdefault(dataset_id, document)
+                else:
+                    text_sources.setdefault((dataset_id, doc_id), document)
+
+        groups: list[tuple[Document, ...]] = []
+        for representative in representatives:
+            if representative.provider != "dify" or not representative.metadata.get("doc_id"):
+                groups.append((representative,))
+            else:
+                doc_id = str(representative.metadata["doc_id"])
+                if representative.metadata.get("doc_type") == DocType.IMAGE:
+                    groups.append(tuple(image_sources[doc_id].values()))
+                else:
+                    identity = (cls._source_dataset_id(representative), doc_id)
+                    groups.append((text_sources[identity],))
+        return groups
 
     def _check_model_support_vision(self) -> bool:
         """Check capabilities on the model instance already resolved for this run."""

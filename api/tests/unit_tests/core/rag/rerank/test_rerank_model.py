@@ -281,9 +281,10 @@ class TestRerankModelRunnerMultimodal:
             top_n=2,
         )
 
-    def test_scores_every_dataset_source_for_a_shared_attachment(
+    def test_only_shared_images_expand_to_multiple_dataset_sources(
         self, rerank_runner: RerankModelRunner, mock_model_instance: MagicMock, sqlite_session: Session
     ) -> None:
+        """Share a file score across datasets while keeping same-ID text and external results independent."""
         _add_query_file(sqlite_session)
         documents = [
             _document(
@@ -299,7 +300,21 @@ class TestRerankModelRunnerMultimodal:
                 ("dataset-b", "document-b"),
             ]
         ]
-        mock_model_instance.invoke_multimodal_rerank.return_value = _rerank_result((0, "shared image", 0.82))
+        documents.extend(
+            [
+                _document("caption", doc_id="shared-attachment", dataset_id="dataset-a", document_id="text"),
+                _document(
+                    "external",
+                    provider="external",
+                    doc_id="shared-attachment",
+                    doc_type=DocType.IMAGE,
+                    document_id="external",
+                ),
+            ]
+        )
+        mock_model_instance.invoke_multimodal_rerank.return_value = _rerank_result(
+            (2, "external", 0.75), (0, "shared image", 0.82), (1, "caption", 0.91)
+        )
 
         with (
             patch(
@@ -316,11 +331,16 @@ class TestRerankModelRunnerMultimodal:
         assert resolve.call_args.kwargs["tenant_id"] == TENANT_ID
         assert resolve.call_args.kwargs["attachment_ids"] == ("shared-attachment",)
         assert resolve.call_args.kwargs["dataset_document_filters"] == DATASET_DOCUMENT_FILTERS
-        assert len(mock_model_instance.invoke_multimodal_rerank.call_args.kwargs["docs"]) == 1
+        assert len(mock_model_instance.invoke_multimodal_rerank.call_args.kwargs["docs"]) == 3
         assert [
-            (doc.metadata["_retrieval_source_dataset_id"], doc.metadata["document_id"], doc.metadata["score"])
+            (doc.metadata.get("_retrieval_source_dataset_id"), doc.metadata["document_id"], doc.metadata["score"])
             for doc in result
-        ] == [("dataset-a", "document-a", 0.82), ("dataset-b", "document-b", 0.82)]
+        ] == [
+            (None, "text", 0.91),
+            ("dataset-a", "document-a", 0.82),
+            ("dataset-b", "document-b", 0.82),
+            (None, "external", 0.75),
+        ]
 
     def test_closes_metadata_session_before_storage_and_provider_io(
         self, rerank_runner: RerankModelRunner, mock_model_instance: MagicMock, sqlite_session: Session
