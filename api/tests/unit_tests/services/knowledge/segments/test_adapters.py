@@ -44,7 +44,7 @@ from repositories.knowledge.upload_file_repository import SQLAlchemyKnowledgeUpl
 from repositories.workspace.workspace_repository import WorkspaceRepository
 from services.knowledge.dataset_access import DatasetAccessService
 from services.knowledge.entities.resource_scope import DatasetRef, SegmentRef
-from services.knowledge.entities.segments import ChildChunkUpdateArgs
+from services.knowledge.entities.segments import ChildChunkRecord, ChildChunkUpdateArgs
 from services.knowledge.segments.adapters import (
     CelerySegmentBatchImportDispatcher,
     ModelManagerSegmentGuard,
@@ -52,6 +52,7 @@ from services.knowledge.segments.adapters import (
     SegmentPresentationAdapter,
 )
 from services.knowledge.segments.application import (
+    ChildChunkNotFoundError,
     DatasetSegmentApplicationService,
     SegmentBatchImportDispatcher,
     SegmentDatasetNotFoundError,
@@ -1463,6 +1464,61 @@ def test_segment_indexing_and_summary_use_closed_read_sessions(
     assert failed.data.status == "error"
     assert failed.data.enabled is False
     assert failed.data.error == "index unavailable"
+
+
+# spec: classic-knowledge-retrieval/change-a-child-chunk
+# spec: classic-knowledge-retrieval/reject-an-inconsistent-list-of-child-chunks
+def test_child_replacement_rejects_invalid_ids_before_changing_rows_or_vectors(
+    indexing_probe: IndexingProbe, sqlite_session_factory: sessionmaker[Session]
+) -> None:
+    app, repository, probe = indexing_probe
+    with sqlite_session_factory.begin() as session:
+        document = session.get(Document, "document-1")
+        assert document is not None
+        document.doc_form = IndexStructureType.PARENT_CHILD_INDEX
+        for parent in ("first", "second"):
+            session.add(_segment(parent, "workspace-1", "dataset-1", "document-1"))
+
+    def replace_children(parent: str, *chunks: ChildChunkUpdateArgs) -> tuple[ChildChunkRecord, ...]:
+        return app.update_child_chunks(
+            RequestContext("edit", None, "editor", "workspace-1"),
+            dataset_id="dataset-1",
+            document_id="document-1",
+            segment_id=parent,
+            chunks=chunks,
+        )
+
+    (first,) = replace_children("first", ChildChunkUpdateArgs(content="Original"))
+    replace_children("first", ChildChunkUpdateArgs(id=first.id, content="Edited"))
+    (old,) = replace_children("second", ChildChunkUpdateArgs(content="Old rates"))
+    title, _ = replace_children(
+        "second", ChildChunkUpdateArgs(content="Title"), ChildChunkUpdateArgs(content="New rates")
+    )
+
+    ref = DatasetRef("workspace-1", "dataset-1").document("document-1")
+    first_children = repository.get_children(ref.segment("first"))
+    second_children = repository.get_children(ref.segment("second"))
+    assert first_children
+    assert [child.data.content for child in first_children] == ["Edited"]
+    assert second_children
+    assert [child.data.content for child in second_children] == ["Title", "New rates"]
+    writes, deleted = probe.writes, list(probe.deleted_ids)
+
+    for child_id, error in (
+        (first.id, ChildChunkNotFoundError),
+        (old.id, ChildChunkNotFoundError),
+        (title.id, ValueError),
+    ):
+        with pytest.raises(error):
+            replace_children(
+                "second",
+                ChildChunkUpdateArgs(id=title.id, content="Changed title"),
+                ChildChunkUpdateArgs(content="New child"),
+                ChildChunkUpdateArgs(id=child_id, content="Conflicting edit"),
+            )
+        assert repository.get_children(ref.segment("first")) == first_children
+        assert repository.get_children(ref.segment("second")) == second_children
+        assert (probe.writes, probe.deleted_ids) == (writes, deleted)
 
 
 def test_child_index_failure_leaves_database_unchanged(indexing_probe: IndexingProbe) -> None:

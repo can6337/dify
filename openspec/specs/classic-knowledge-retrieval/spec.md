@@ -28,6 +28,12 @@ Editors SHALL be able to add, change and disable segments of a classic document.
 - **WHEN** the member edits a child of the first parent
 - **THEN** the edit updates the child under that parent and attempting the same child under the second parent fails
 
+#### Scenario: Reject an inconsistent list of child chunks
+
+- **GIVEN** an editor replaces a parent's list of child chunks
+- **WHEN** the list names a child that no longer belongs to that parent or names the same existing child twice
+- **THEN** Dify rejects the entire edit and keeps the stored and searchable children unchanged
+
 #### Scenario: Cloud restricts child edits
 
 - **GIVEN** a member can view a parent and its children on a Cloud plan without child editing

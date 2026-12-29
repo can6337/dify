@@ -1113,15 +1113,26 @@ class SegmentMutationService:
     def update_child_chunks(
         self, segment_ref: SegmentRef, *, chunks: Sequence[ChildChunkUpdateArgs], actor_id: str
     ) -> tuple[ChildChunkRecord, ...]:
+        """Replace a parent's children and return the added or edited chunks in position order.
+
+        Entries without an ID create children. Omitted children are deleted.
+        An unknown or repeated ID rejects the whole list before any row or vector changes.
+        """
         with self._child_mutation_lock(segment_ref):
             existing = self._children(segment_ref)
             remaining = {child.data.id: child for child in existing}
+            seen_ids: set[str] = set()
             added: list[ChildChunkState] = []
             updated: list[ChildChunkState] = []
             for chunk in chunks:
                 if chunk.id:
+                    if chunk.id in seen_ids:
+                        raise ValueError("Duplicate child chunk ID")
+                    seen_ids.add(chunk.id)
                     previous = remaining.pop(chunk.id, None)
-                    if previous is not None and previous.data.content != chunk.content:
+                    if previous is None:
+                        raise ChildChunkNotFoundError("Child chunk not found")
+                    if previous.data.content != chunk.content:
                         updated.append(self._updated_child(previous, chunk.content, actor_id))
                 else:
                     added.append(

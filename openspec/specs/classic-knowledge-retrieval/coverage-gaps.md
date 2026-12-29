@@ -6,7 +6,6 @@ These scenarios have no linked test in this repository. The notes identify the m
 | --------------------------------------------- | -------- | ------------------------------------------------------------------- |
 | Update an enabled segment                     | untested | Check stored content and search results after both indexing passes. |
 | Disable one segment                           | untested | Compare returned segment identities before and after disablement.   |
-| Change a child chunk                          | untested | Compare both parent lists and reject a mismatched child identifier. |
 | Cloud restricts child edits                   | untested | Compare child reads and edits across plan eligibility.              |
 | A CSV import fails during indexing            | untested | Interrupt indexing after a known row and reconcile the count.       |
 | Reject a mixed metadata update                | untested | Compare all documents after a late validation failure.              |
