@@ -1789,6 +1789,41 @@ def test_triggered_workflow_resume_accepts_community_edition_logical_team_queue(
         assert resumed_trigger.status == WorkflowTriggerStatus.PAUSED
 
 
+def test_resumed_chatflow_retires_its_checkpoint_after_completion(
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_engine: Engine,
+    sqlite_session_factory: sessionmaker[Session],
+    knowledge_retrieval: KnowledgeRetriever,
+    response_publisher: _ResponsePublisher,
+) -> None:
+    """A committed Chatflow result releases the resumed checkpoint and its stored state."""
+    _pause_run(
+        monkeypatch,
+        sqlite_engine,
+        sqlite_session_factory,
+        _build_advanced_chat_generate_entity("conversation-id"),
+        conversation_id="conversation-id",
+    )
+    deleted: list[str] = []
+
+    def finish_chat(_generator: AdvancedChatAppGenerator, **_kwargs: object) -> Generator[Mapping[str, object]]:
+        with sqlite_session_factory.begin() as session:
+            session.get_one(WorkflowRun, "run-id").status = WorkflowExecutionStatus.SUCCEEDED
+        yield {"event": "workflow_finished", "data": {"status": "succeeded"}}
+
+    monkeypatch.setattr("repositories.sqlalchemy_api_workflow_run_repository.storage.delete", deleted.append)
+    monkeypatch.setattr(workflow_execute_task_module, "_resume_advanced_chat", _resume_advanced_chat)
+    monkeypatch.setattr(AdvancedChatAppGenerator, "resume", finish_chat)
+
+    _resume_app_execution({"workflow_run_id": "run-id"}, knowledge_retrieval=knowledge_retrieval)
+
+    assert json.loads(response_publisher.get_nowait())["data"]["status"] == "succeeded"
+    with sqlite_session_factory() as session:
+        assert session.get_one(WorkflowRun, "run-id").status == WorkflowExecutionStatus.SUCCEEDED
+        assert session.scalar(select(WorkflowPause.id)) is None
+    assert deleted == ["state"]
+
+
 def test_resume_advanced_chat_publishes_events_for_originally_blocking_runs(
     monkeypatch: pytest.MonkeyPatch,
     response_publisher: _ResponsePublisher,

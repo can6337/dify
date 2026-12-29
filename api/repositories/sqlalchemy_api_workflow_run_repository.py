@@ -1746,6 +1746,8 @@ class DifyAPISQLAlchemyWorkflowRunRepository(APIWorkflowRunRepository):
     def delete_workflow_pause(
         self,
         pause_entity: WorkflowPauseEntity,
+        *,
+        only_if_finished: bool = False,
     ) -> None:
         """
         Delete a workflow pause state.
@@ -1756,10 +1758,12 @@ class DifyAPISQLAlchemyWorkflowRunRepository(APIWorkflowRunRepository):
 
         Args:
             pause_entity: The pause entity to delete
+            only_if_finished: Skip missing or replaced checkpoints, active pauses
+                and runs without a committed terminal status.
 
         Raises:
             ValueError: If pause_entity is invalid
-            _WorkflowRunError: If workflow is not paused
+            _WorkflowRunError: If the pause is missing and only_if_finished is false
 
         Note:
             Storage deletion is best-effort. If it fails, the pause record is
@@ -1769,9 +1773,18 @@ class DifyAPISQLAlchemyWorkflowRunRepository(APIWorkflowRunRepository):
         workflow_run_id: str | None = None
         try:
             with self._session_maker() as session, session.begin():
-                # Get the pause model by ID
-                pause_model = session.get(WorkflowPause, pause_entity.id)
+                stmt = select(WorkflowPause).where(WorkflowPause.id == pause_entity.id)
+                if only_if_finished:
+                    stmt = stmt.join(WorkflowRun, WorkflowRun.id == WorkflowPause.workflow_run_id).where(
+                        WorkflowRun.id == pause_entity.workflow_execution_id,
+                        WorkflowRun.workflow_id == WorkflowPause.workflow_id,
+                        WorkflowRun.status.in_(WorkflowExecutionStatus.ended_values()),
+                        WorkflowPause.resumed_at.is_not(None),
+                    )
+                pause_model = session.scalar(stmt)
                 if pause_model is None:
+                    if only_if_finished:
+                        return
                     raise _WorkflowRunError(f"WorkflowPause not found: {pause_entity.id}")
                 state_object_key = pause_model.state_object_key
                 workflow_run_id = pause_model.workflow_run_id

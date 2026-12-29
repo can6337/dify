@@ -227,8 +227,9 @@ class LogstoreAPIWorkflowRunRepository(APIWorkflowRunRepository):
         )
 
     @override
-    def delete_workflow_pause(self, pause_entity: WorkflowPauseEntity) -> None:
-        self._control_repository.delete_workflow_pause(pause_entity)
+    def delete_workflow_pause(self, pause_entity: WorkflowPauseEntity, *, only_if_finished: bool = False) -> None:
+        """Use the SQL control run for checkpoint cleanup, including the terminal status check."""
+        self._control_repository.delete_workflow_pause(pause_entity, only_if_finished=only_if_finished)
 
     @override
     def prune_pauses(

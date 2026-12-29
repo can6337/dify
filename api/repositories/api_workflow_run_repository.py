@@ -696,6 +696,8 @@ class APIWorkflowRunRepository(Protocol):
     def delete_workflow_pause(
         self,
         pause_entity: WorkflowPauseEntity,
+        *,
+        only_if_finished: bool = False,
     ) -> None:
         """
         Delete a workflow pause state.
@@ -706,10 +708,12 @@ class APIWorkflowRunRepository(Protocol):
 
         Args:
             pause_entity: The pause entity to delete
+            only_if_finished: Only retire a resumed checkpoint whose run is terminal.
+                Missing or replaced checkpoints are then a no-op.
 
         Raises:
             ValueError: If pause_entity is invalid
-            RuntimeError: If workflow is not paused
+            RuntimeError: If the pause is missing and only_if_finished is false
 
         Note:
             This operation is irreversible. The stored workflow state will be

@@ -734,7 +734,11 @@ def _resume_app_execution(
 
 
 def _resume_saved_run(workflow_run_id: str, *, knowledge_retrieval: KnowledgeRetriever, reconcile_only: bool) -> None:
-    """Restore the saved run and its original workflow entry before claiming the pause."""
+    """Restore the saved run and its original workflow entry before claiming the pause.
+
+    After Chatflow resumes, retire only the claimed checkpoint of a finished run.
+    A stream can end while the run is still active or waiting on a new pause.
+    """
 
     session_factory = sessionmaker(bind=db.engine, expire_on_commit=False)
     if _reconcile_trigger_result(
@@ -954,6 +958,10 @@ def _resume_saved_run(workflow_run_id: str, *, knowledge_retrieval: KnowledgeRet
                     workflow_run=workflow_run,
                     session=session,
                 )
+            try:
+                workflow_run_repo.delete_workflow_pause(pause_entity, only_if_finished=True)
+            except Exception:
+                logger.exception("Failed to clean resumed Chatflow pause %s", pause_entity.id)
         case WorkflowAppGenerateEntity():
             graph_engine_layers = _get_trigger_resume_layers(session_factory, workflow_run_id)
             _resume_workflow(

@@ -487,9 +487,15 @@ def test_retiring_a_workflow_pause_removes_only_its_reasons(
     first = pause(workflow_run.id, "one", "two")
     repository.resume_workflow_pause(workflow_run.id, first)
     second = pause(workflow_run.id, "two")
+    # The first attempt can finish streaming after its checkpoint was replaced.
+    repository.delete_workflow_pause(first, only_if_finished=True)
     assert stored_reasons() == {(sibling.id, "unrelated"), (second.id, "two")}
 
     repository.resume_workflow_pause(workflow_run.id, second)
+    repository.delete_workflow_pause(second, only_if_finished=True)
+    assert stored_reasons() == {(sibling.id, "unrelated"), (second.id, "two")}
+    assert len(storage.objects) == 2
+
     repository.delete_workflow_pause(second)
     assert stored_reasons() == {(sibling.id, "unrelated")}
 
