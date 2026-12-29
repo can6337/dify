@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, call
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 from sqlalchemy import event, select
@@ -21,6 +21,7 @@ from core.app.app_config.entities import (
 )
 from core.helper import encrypter
 from core.prompt.utils.prompt_template_parser import PromptTemplateParser
+from core.workflow.nodes.knowledge_retrieval.entities import KnowledgeRetrievalNodeData
 from graphon.enums import BuiltinNodeTypes
 from graphon.model_runtime.entities.llm_entities import LLMMode
 from graphon.model_runtime.entities.message_entities import PromptMessageRole
@@ -182,6 +183,171 @@ def test__convert_to_http_request_node_for_workflow_app(
 
     body = json.loads(nodes[0]["data"]["body"]["data"])
     assert body["params"]["query"] == ""
+
+
+def _converted_retrieval(session: Session, mode: AppMode, settings: dict[str, object]) -> dict[str, Any]:
+    """Reload the converted draft from SQLite and verify the original app and settings remain intact."""
+    source = _app_model(mode=mode, app_model_config_id="config-1")
+    datasets = [{"dataset": {"id": dataset_id, "enabled": True}} for dataset_id in ("one", "two")]
+    config = _app_model_config(
+        model=json.dumps({"provider": "local", "name": "chat", "mode": "chat", "completion_params": {}}),
+        user_input_form=json.dumps([{"text-input": {"label": "Topic", "variable": "topic", "required": True}}]),
+        pre_prompt="Summarize {{topic}}.",
+        dataset_query_variable="topic",
+        dataset_configs=json.dumps({"datasets": {"datasets": datasets}, **settings}),
+    )
+    session.add_all([source, config])
+    session.commit()
+    with patch.object(converter_module.app_was_created, "send", autospec=True):
+        draft = WorkflowConverter().convert_to_workflow(
+            app_model=source,
+            account=_account(),
+            name="Converted",
+            icon_type="",
+            icon="",
+            icon_background="",
+            session=session,
+        )
+    session.expire_all()
+    assert source.id != draft.id
+    assert source.mode == mode
+    assert config.dataset_configs_dict == {"datasets": {"datasets": datasets}, **settings}
+    workflow = session.scalars(select(Workflow).where(Workflow.app_id == draft.id)).one()
+    assert workflow.version == Workflow.VERSION_DRAFT
+    return next(
+        node["data"]
+        for node in workflow.graph_dict["nodes"]
+        if node["data"]["type"] == BuiltinNodeTypes.KNOWLEDGE_RETRIEVAL
+    )
+
+
+# spec: workflow-authoring/converted-drafts-retain-knowledge-retrieval-settings
+@pytest.mark.parametrize("mode", [AppMode.CHAT, AppMode.COMPLETION])
+def test_converted_draft_preserves_weighted_search_and_manual_filters(sqlite_session: Session, mode: AppMode) -> None:
+    """Conversion must preserve ranking, editable conditions and the binding to the app input."""
+    weights = {
+        "weight_type": "keyword_first",
+        "vector_setting": {"embedding_provider_name": "local", "embedding_model_name": "embed", "vector_weight": 0.3},
+        "keyword_setting": {"keyword_weight": 0.7},
+    }
+    first = {
+        "id": "a",
+        "metadata_id": "category-id",
+        "name": "category",
+        "comparison_operator": "is",
+        "value": "reports-{{topic}}",
+    }
+    second = {"id": "b", "name": "year", "comparison_operator": ">", "value": 2020}
+    data = _converted_retrieval(
+        sqlite_session,
+        mode,
+        {
+            "retrieval_model": "multiple",
+            "top_k": 2,
+            "score_threshold_enabled": True,
+            "score_threshold": 0.35,
+            "reranking_mode": "weighted_score",
+            "weights": weights,
+            "metadata_filtering_mode": "manual",
+            "metadata_filtering_conditions": {"logical_operator": "or", "conditions": [first, second]},
+        },
+    )
+    node = KnowledgeRetrievalNodeData.model_validate(data)
+    assert node.dataset_ids == ["one", "two"]
+    assert node.query_variable_selector == (["sys", "query"] if mode == AppMode.CHAT else ["start", "topic"])
+    config = node.multiple_retrieval_config
+    assert config is not None
+    assert config.reranking_enable
+    assert config.reranking_mode == "weighted_score"
+    assert config.top_k == 2
+    assert config.score_threshold == 0.35
+    assert data["multiple_retrieval_config"]["weights"] == weights
+    assert node.metadata_filtering_mode == "manual"
+    assert data["metadata_filtering_conditions"] == {
+        "logical_operator": "or",
+        "conditions": [{**first, "value": "reports-{{#start.topic#}}"}, second],
+    }
+
+
+# spec: workflow-authoring/converted-drafts-retain-knowledge-retrieval-settings
+def test_converted_draft_keeps_reranking_off_with_a_saved_model(sqlite_session: Session) -> None:
+    """Having a saved provider must not implicitly switch reranking back on."""
+    data = _converted_retrieval(
+        sqlite_session,
+        AppMode.CHAT,
+        {
+            "retrieval_model": "multiple",
+            "reranking_enabled": False,
+            "reranking_model": {"reranking_provider_name": "local", "reranking_model_name": "rank"},
+        },
+    )
+    node = KnowledgeRetrievalNodeData.model_validate(data)
+    assert node.multiple_retrieval_config is not None
+    assert not node.multiple_retrieval_config.reranking_enable
+    assert data["multiple_retrieval_config"]["reranking_model"] == {"provider": "local", "model": "rank"}
+
+
+# spec: workflow-authoring/converted-drafts-retain-knowledge-retrieval-settings
+def test_converted_draft_accepts_disabled_weighted_search_with_no_weights(sqlite_session: Session) -> None:
+    """An inactive method without weights must not make the converted node require them."""
+    data = _converted_retrieval(
+        sqlite_session,
+        AppMode.CHAT,
+        {"retrieval_model": "multiple", "reranking_enabled": False, "reranking_mode": "weighted_score"},
+    )
+    config = KnowledgeRetrievalNodeData.model_validate(data).multiple_retrieval_config
+    assert config is not None
+    assert not config.reranking_enable
+    assert config.reranking_mode == "reranking_model"
+    assert config.weights is None
+
+
+# spec: workflow-authoring/converted-drafts-retain-knowledge-retrieval-settings
+def test_legacy_filters_remain_individually_editable_without_changing_literal_values(sqlite_session: Session) -> None:
+    """Repeated names can have different conditions and legacy configurations can omit editor IDs."""
+    first = {"name": "tag", "comparison_operator": "in", "value": ["red", "blue"]}
+    second = {"name": "tag", "comparison_operator": "is not", "value": "{{unknown}}"}
+    data = _converted_retrieval(
+        sqlite_session,
+        AppMode.COMPLETION,
+        {
+            "retrieval_model": "single",
+            "metadata_filtering_mode": "manual",
+            "metadata_filtering_conditions": {"conditions": [first, second]},
+        },
+    )
+    filters = data["metadata_filtering_conditions"]
+    assert filters["logical_operator"] == "and"
+    left, right = filters["conditions"]
+    assert left["id"]
+    assert right["id"]
+    assert left["id"] != right["id"]
+    assert left == {**first, "id": left["id"]}
+    assert right == {**second, "id": right["id"]}
+
+
+# spec: workflow-authoring/converted-drafts-retain-knowledge-retrieval-settings
+def test_single_retrieval_keeps_the_automatic_metadata_model(sqlite_session: Session) -> None:
+    """The metadata model can differ from the model used for dataset routing."""
+    metadata_model = {"provider": "local", "name": "filter", "mode": "chat", "completion_params": {"temperature": 0.1}}
+    data = _converted_retrieval(
+        sqlite_session,
+        AppMode.COMPLETION,
+        {
+            "retrieval_model": "single",
+            "metadata_filtering_mode": "automatic",
+            "metadata_model_config": metadata_model,
+            "metadata_filtering_conditions": {"logical_operator": "or"},
+        },
+    )
+    node = KnowledgeRetrievalNodeData.model_validate(data)
+    assert node.metadata_filtering_mode == "automatic"
+    assert data["metadata_filtering_conditions"] == {"logical_operator": "or", "conditions": []}
+    assert node.metadata_model_config is not None
+    assert node.metadata_model_config.model_dump() == metadata_model
+    assert node.single_retrieval_config is not None
+    assert node.single_retrieval_config.model.name == "chat"
+    assert node.multiple_retrieval_config is None
 
 
 def test__convert_to_knowledge_retrieval_node_for_chatbot() -> None:

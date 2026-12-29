@@ -172,6 +172,12 @@ Mode conversion SHALL accept only `completion` apps (converting to Workflow) and
 - **WHEN** an authorized editor converts it to Workflow or Chatflow orchestration (or attempts conversion on an `agent-chat` or already-`workflow` app)
 - **THEN** a new unpublished Workflow or Chatflow app is created with an equivalent linear draft graph (omitting Knowledge Retrieval in Workflow mode if no query variable is configured, and inheriting Enterprise Web App access mode) while the source app remains intact, and unsupported modes fail as not found
 
+#### Scenario: Converted drafts retain knowledge retrieval settings
+
+- **GIVEN** a Basic Chat or Completion app with knowledge retrieval, ranking preferences and metadata filters
+- **WHEN** an editor converts the app and opens the new draft
+- **THEN** the draft keeps the original retrieval strategy, ranking method and weights or disabled reranking, and resolves metadata filter inputs against the corresponding draft variables without changing the source app
+
 ### Requirement: Manage canvas comment threads, mentions, author-only edits, and one-way resolution
 
 Canvas comments SHALL belong to the app across draft edits, releases, and restores, ordered newest-first with non-blank bodies up to 1,000 characters. Mentions SHALL reject malformed identifiers, ignore non-workspace users, and notify only newly mentioned workspace members other than the actor. Editing, moving, or deleting a comment or reply SHALL be restricted to its creator, and resolving a thread SHALL be a one-way idempotent transition that still allows replies.

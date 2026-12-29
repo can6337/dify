@@ -26,7 +26,7 @@ from graphon.nodes import BuiltinNodeTypes
 from graphon.variables.input_entities import VariableEntity
 from models import Account
 from models.api_based_extension import APIBasedExtension, APIBasedExtensionPoint
-from models.model import App, AppMode, AppModelConfig, IconType, load_annotation_reply_config
+from models.model import App, AppMode, AppModelConfig, DatasetConfigs, IconType, load_annotation_reply_config
 from models.workflow import Workflow, WorkflowType
 from repositories.file.upload_file_repository import lock_and_validate_owned_upload_files_in_session
 from repositories.workflow.upload_file_references import lock_new_workflow_upload_file_references
@@ -130,12 +130,11 @@ class WorkflowConverter:
 
     def convert_app_model_config_to_workflow(
         self, app_model: App, app_model_config: AppModelConfig, account_id: str, session: Session
-    ):
-        """
-        Convert app model config to workflow mode
-        :param app_model: App instance
-        :param app_model_config: AppModelConfig instance
-        :param account_id: Account ID
+    ) -> Workflow:
+        """Persist a new draft graph from a Basic Chat or Completion config, leaving the source intact.
+
+        Use the source app's session to resolve extensions and validate referenced uploads. Invalid configuration
+        or missing references propagate to the caller before the draft is committed.
         """
         # get new app mode
         new_app_mode = self._get_new_app_mode(app_model)
@@ -182,6 +181,12 @@ class WorkflowConverter:
             )
 
             if knowledge_retrieval_node:
+                self._bind_retrieval_editor_fields(
+                    knowledge_retrieval_node["data"],
+                    app_model_config.dataset_configs_dict,
+                    start_node["data"]["variables"],
+                    external_data_variable_node_mapping,
+                )
                 graph = self._append_node(graph, knowledge_retrieval_node)
 
         # convert to llm node
@@ -405,12 +410,9 @@ class WorkflowConverter:
     def _convert_to_knowledge_retrieval_node(
         self, new_app_mode: AppMode, dataset_config: DatasetEntity, model_config: ModelConfigEntity
     ) -> _NodeType | None:
-        """
-        Convert datasets to Knowledge Retrieval Node
-        :param new_app_mode: new app mode
-        :param dataset_config: dataset
-        :param model_config: model config
-        :return:
+        """Build the retrieval node from the source app's effective settings without changing the source.
+
+        Chatflow uses the system query. A Completion app without a query binding has no retrieval node.
         """
         retrieve_config = dataset_config.retrieve_config
         if new_app_mode == AppMode.ADVANCED_CHAT:
@@ -421,6 +423,12 @@ class WorkflowConverter:
         else:
             return None
 
+        reranking_enabled = retrieve_config.reranking_enabled is not False
+        reranking_mode = retrieve_config.rerank_mode or "reranking_model"
+        # The node requires weights for weighted_score even when reranking is switched off.
+        if not reranking_enabled and reranking_mode == "weighted_score" and retrieve_config.weights is None:
+            reranking_mode = "reranking_model"
+
         return {
             "id": "knowledge_retrieval",
             "position": None,
@@ -430,6 +438,13 @@ class WorkflowConverter:
                 "query_variable_selector": query_variable_selector,
                 "dataset_ids": dataset_config.dataset_ids,
                 "retrieval_mode": retrieve_config.retrieve_strategy.value,
+                "metadata_filtering_mode": retrieve_config.metadata_filtering_mode or "disabled",
+                "metadata_model_config": retrieve_config.metadata_model_config.model_dump(mode="json")
+                if retrieve_config.metadata_model_config is not None
+                else None,
+                "metadata_filtering_conditions": retrieve_config.metadata_filtering_conditions.model_dump(mode="json")
+                if retrieve_config.metadata_filtering_conditions is not None
+                else None,
                 "single_retrieval_config": {
                     "model": {
                         "provider": model_config.provider,
@@ -446,12 +461,54 @@ class WorkflowConverter:
                 "multiple_retrieval_config": {
                     "top_k": retrieve_config.top_k,
                     "score_threshold": retrieve_config.score_threshold,
+                    "reranking_enable": reranking_enabled,
+                    "reranking_mode": reranking_mode,
                     "reranking_model": retrieve_config.reranking_model,
+                    "weights": retrieve_config.weights,
                 }
                 if retrieve_config.retrieve_strategy == DatasetRetrieveConfigEntity.RetrieveStrategy.MULTIPLE
                 else None,
             },
         }
+
+    def _bind_retrieval_editor_fields(
+        self,
+        data: dict[str, Any],
+        source: DatasetConfigs,
+        variables: list[dict[str, Any]],
+        external_variables: dict[str, str],
+    ) -> None:
+        """Bind draft inputs and restore editor fields omitted by the runtime's normalized retrieval config.
+
+        The source and normalized data describe the same ordered filters. Only mutate the new draft.
+        Preserve unknown placeholders and give legacy filters distinct keys for independent edits.
+        """
+        multiple = data.get("multiple_retrieval_config")
+        if multiple is not None:
+            if model := multiple.get("reranking_model"):
+                multiple["reranking_model"] = {
+                    "provider": model["reranking_provider_name"],
+                    "model": model["reranking_model_name"],
+                }
+            if weights := multiple.get("weights"):
+                multiple["weights"] = {
+                    **weights,
+                    "weight_type": (source.get("weights") or {}).get("weight_type") or "customized",
+                }
+
+        filters = data.get("metadata_filtering_conditions")
+        if filters is None:
+            return
+        saved = (source.get("metadata_filtering_conditions") or {}).get("conditions") or []
+        filters["logical_operator"] = filters.get("logical_operator") or "and"
+        filters["conditions"] = filters.get("conditions") or []
+        for index, condition in enumerate(filters["conditions"]):
+            original = saved[index] if index < len(saved) else {}
+            condition["id"] = original.get("id") or f"{condition['name']}-{index}"
+            if "metadata_id" in original:
+                condition["metadata_id"] = original["metadata_id"]
+            if isinstance(value := condition.get("value"), str):
+                condition["value"] = self._replace_template_variables(value, variables, external_variables)
 
     def _convert_to_llm_node(
         self,
