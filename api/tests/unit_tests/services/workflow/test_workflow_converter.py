@@ -329,6 +329,40 @@ def test__convert_to_llm_node_for_chatbot_advanced_chat_model_without_template(
     assert node["data"]["memory"] is None
 
 
+@pytest.mark.parametrize(
+    ("app_mode", "model_mode", "configured", "expected"),
+    [
+        (AppMode.CHAT, LLMMode.COMPLETION, [], ["\nHuman:", "</histories>"]),
+        (AppMode.CHAT, LLMMode.COMPLETION, ["<end>"], ["<end>"]),
+        (AppMode.CHAT, LLMMode.CHAT, [], []),
+        (AppMode.COMPLETION, LLMMode.COMPLETION, [], []),
+    ],
+)
+# spec: workflow-authoring/convert-a-completion-or-basic-chat-app-into-a-new-workflow-or-chatflow-draft
+def test_simple_prompt_conversion_preserves_completion_stops(
+    converter: WorkflowConverter,
+    app_mode: AppMode,
+    model_mode: LLMMode,
+    configured: list[str],
+    expected: list[str],
+) -> None:
+    model = ModelConfigEntity(
+        provider="example", model="example", mode=model_mode, parameters={"temperature": 0.2}, stop=configured
+    )
+    node = converter._convert_to_llm_node(
+        original_app_mode=app_mode,
+        new_app_mode=AppMode.ADVANCED_CHAT if app_mode == AppMode.CHAT else AppMode.WORKFLOW,
+        graph=_build_start_graph(),
+        model_config=model,
+        prompt_template=PromptTemplateEntity(
+            prompt_type=PromptTemplateEntity.PromptType.SIMPLE, simple_prompt_template="Plan my trip."
+        ),
+    )
+
+    assert node["data"]["model"]["completion_params"] == {"temperature": 0.2, "stop": expected}
+    assert model.parameters == {"temperature": 0.2}
+
+
 def test__convert_to_llm_node_for_workflow_advanced_completion_model(default_variables: list[VariableEntity]) -> None:
     workflow_converter = WorkflowConverter()
     graph = {"nodes": [workflow_converter._convert_to_start_node(default_variables)], "edges": []}

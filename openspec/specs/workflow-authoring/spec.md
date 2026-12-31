@@ -171,6 +171,7 @@ Mode conversion SHALL accept only `completion` apps (converting to Workflow) and
 - **GIVEN** an existing `completion` or basic `chat` app configured with input variables, a prompt template, model settings, and optional datasets or external API data tools
 - **WHEN** an authorized editor converts it to Workflow or Chatflow orchestration (or attempts conversion on an `agent-chat` or already-`workflow` app)
 - **THEN** a new unpublished Workflow or Chatflow app is created with an equivalent linear draft graph (omitting Knowledge Retrieval in Workflow mode if no query variable is configured, and inheriting Enterprise Web App access mode) while the source app remains intact, and unsupported modes fail as not found
+- **AND** a Basic Chat app with a simple prompt and a completion-mode model keeps its configured stop sequences or, when none are configured, the stop sequences from its prompt rules
 
 ### Requirement: Manage canvas comment threads, mentions, author-only edits, and one-way resolution
 

@@ -464,7 +464,12 @@ class WorkflowConverter:
         external_data_variable_node_mapping: dict[str, str] | None = None,
     ) -> _NodeType:
         """
-        Convert to LLM Node
+        Convert the prompt and model settings into an LLM node.
+
+        A simple completion prompt supplies its own stop sequences when
+        the model has none configured. Keep those defaults on the new node
+        without changing the source model's parameters.
+
         :param original_app_mode: original app mode
         :param new_app_mode: new app mode
         :param graph: graph
@@ -479,6 +484,7 @@ class WorkflowConverter:
             filter(lambda n: n["data"]["type"] == BuiltinNodeTypes.KNOWLEDGE_RETRIEVAL, graph["nodes"]), None
         )
 
+        stop = model_config.stop
         role_prefix = None
         prompts: Any | None = None
 
@@ -552,6 +558,7 @@ class WorkflowConverter:
                 if not isinstance(prompt_rules, dict):
                     raise TypeError(f"Expected dict for prompt_rules, got {type(prompt_rules)}")
 
+                stop = stop or prompt_rules.get("stops") or []
                 role_prefix = {
                     "user": prompt_rules.get("human_prefix", "Human"),
                     "assistant": prompt_rules.get("assistant_prefix", "Assistant"),
@@ -584,8 +591,6 @@ class WorkflowConverter:
         if new_app_mode == AppMode.ADVANCED_CHAT:
             memory = {"role_prefix": role_prefix, "window": {"enabled": False}}
 
-        completion_params = model_config.parameters
-        completion_params.update({"stop": model_config.stop})
         return {
             "id": "llm",
             "position": None,
@@ -596,7 +601,7 @@ class WorkflowConverter:
                     "provider": model_config.provider,
                     "name": model_config.model,
                     "mode": model_config.mode,
-                    "completion_params": completion_params,
+                    "completion_params": {**model_config.parameters, "stop": list(stop)},
                 },
                 "prompt_template": prompts,
                 "memory": memory,
