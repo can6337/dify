@@ -466,10 +466,10 @@ class WorkflowConverter:
         """
         Build an LLM node for a graph with a Start node.
 
-        For a chat model, Basic Chat uses the simple prompt as system instructions
-        because the current query supplies the user message. Completion uses the
-        simple prompt itself as the user message. A missing simple prompt raises
-        ValueError before stop settings are added to the model parameters.
+        A chat model receives Basic Chat instructions as a system message
+        and Completion instructions as a user message. For a simple prompt
+        with a completion model, use the prompt rules' default stop sequences
+        when no stops are configured. Leave the source model unchanged.
 
         :param original_app_mode: original app mode
         :param new_app_mode: new app mode
@@ -485,6 +485,7 @@ class WorkflowConverter:
             filter(lambda n: n["data"]["type"] == BuiltinNodeTypes.KNOWLEDGE_RETRIEVAL, graph["nodes"]), None
         )
 
+        stop = model_config.stop
         role_prefix = None
         prompts: Any | None = None
 
@@ -559,6 +560,7 @@ class WorkflowConverter:
                 if not isinstance(prompt_rules, dict):
                     raise TypeError(f"Expected dict for prompt_rules, got {type(prompt_rules)}")
 
+                stop = stop or prompt_rules.get("stops") or []
                 role_prefix = {
                     "user": prompt_rules.get("human_prefix", "Human"),
                     "assistant": prompt_rules.get("assistant_prefix", "Assistant"),
@@ -591,8 +593,6 @@ class WorkflowConverter:
         if new_app_mode == AppMode.ADVANCED_CHAT:
             memory = {"role_prefix": role_prefix, "window": {"enabled": False}}
 
-        completion_params = model_config.parameters
-        completion_params.update({"stop": model_config.stop})
         return {
             "id": "llm",
             "position": None,
@@ -603,7 +603,7 @@ class WorkflowConverter:
                     "provider": model_config.provider,
                     "name": model_config.model,
                     "mode": model_config.mode,
-                    "completion_params": completion_params,
+                    "completion_params": {**model_config.parameters, "stop": list(stop)},
                 },
                 "prompt_template": prompts,
                 "memory": memory,
