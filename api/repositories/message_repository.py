@@ -30,7 +30,7 @@ from repositories.conversation_access import (
     message_sender_scope,
     transferred_web_message_scope,
 )
-from repositories.message_projection import snapshot_console_message, snapshot_message
+from repositories.message_projection import snapshot_console_message, snapshot_message_page
 from services.app_definition_query_service import AppDefinitionUnavailableError
 from services.entities.message_entities import (
     ConsoleMessageRecord,
@@ -105,9 +105,7 @@ class MessageRepository:
                     app=app,
                     actor=actor,
                     conversation_id=conversation_id,
-                    page=tuple(
-                        snapshot_message(message=message, session=session) for message in reversed(messages[:limit])
-                    ),
+                    page=snapshot_message_page(messages=messages[:limit][::-1], session=session),
                 ),
             )
 
