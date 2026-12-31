@@ -175,11 +175,19 @@ Workflow runs SHALL enforce configured bounds on total node execution steps acro
 
 Stopping a `running` task SHALL drop queued unstarted nodes, allow in-flight node steps to finish, and finalize the run (and any partial Chatflow reply) as `stopped`. Stopping a `paused` run SHALL immediately transition it to `stopped`, invalidate pending Human Input forms, clean up pause state and active agent workspaces, and close open pause-bridging event streams.
 
+Stopping a `paused` run SHALL mark only nodes still in `running`, `paused`, or `retry` as `failed` with the stop reason.
+
 #### Scenario: Stopping a paused run invalidates waiting forms and prevents resumption
 
 - **GIVEN** a run in `paused` status awaiting a Human Input form
 - **WHEN** an authorized caller stops the task and a recipient later submits the form
 - **THEN** the run immediately transitions to `stopped`, open subscribers receive the terminal stopped state, the pause checkpoint is removed, and the late form submission is rejected without resuming the run
+
+#### Scenario: Stopping a paused run preserves nodes that finish during cancellation
+
+- **GIVEN** a paused run with several unfinished nodes
+- **WHEN** a node records a successful result before the stop takes effect on that node
+- **THEN** the run stops, the successful node retains its output and timing, and the remaining unfinished nodes fail with the stop reason
 
 ### Requirement: Suspend, replay, and resume runs across Human Input pauses
 

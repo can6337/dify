@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import event, select
+from sqlalchemy import Connection, Update, event, select, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from core.workflow.nodes.human_input.entities import FormDefinition, ParagraphInputConfig, UserActionConfig
@@ -15,11 +15,17 @@ from core.workflow.nodes.human_input.enums import FormInputType, HumanInputFormS
 from core.workflow.nodes.human_input.pause_reason import HumanInputRequired
 from enums.creator import CreatorUserRole
 from graphon.entities.pause_reason import HitlRequired, PauseReasonType  # pyrefly: ignore[deprecated] - Legacy HITL remains supported.
-from graphon.enums import WorkflowExecutionStatus, WorkflowType
+from graphon.enums import WorkflowExecutionStatus, WorkflowNodeExecutionStatus, WorkflowType
 from models import Message
 from models.enums import ConversationFromSource, MessageStatus, WorkflowRunTriggeredFrom
 from models.human_input import HumanInputForm, HumanInputFormRecipient, RecipientType
-from models.workflow import WorkflowPause, WorkflowPauseReason, WorkflowRun
+from models.workflow import (
+    WorkflowNodeExecutionModel,
+    WorkflowNodeExecutionTriggeredFrom,
+    WorkflowPause,
+    WorkflowPauseReason,
+    WorkflowRun,
+)
 from models.workflow import WorkflowType as ModelWorkflowType
 from repositories.api_workflow_run_repository import AppWorkflowRunStats
 from repositories.sqlalchemy_api_workflow_run_repository import (
@@ -771,6 +777,96 @@ def test_stop_paused_task_is_scoped_and_invalidates_pause_and_forms(
         assert message.status == MessageStatus.PAUSED
         delete_state.assert_not_called()
     assert foreign_message.status == MessageStatus.PAUSED
+
+
+# spec: workflow-execution/stopping-a-paused-run-preserves-nodes-that-finish-during-cancellation
+def test_stop_paused_task_preserves_nodes_that_finish_during_cancellation(
+    sqlite_session: Session, sqlite_session_factory: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stopped_at = datetime(2026, 1, 1, 12)
+    monkeypatch.setattr("repositories.sqlalchemy_api_workflow_run_repository.naive_utc_now", lambda: stopped_at)
+    run = _workflow_run(run_id="run-1", tenant_id="tenant-1", status=WorkflowExecutionStatus.PAUSED)
+    task_id = "task-1"
+    run.task_id = task_id
+
+    def node(node_id: str, status: WorkflowNodeExecutionStatus, age_seconds: int) -> WorkflowNodeExecutionModel:
+        execution = WorkflowNodeExecutionModel(
+            id=node_id,
+            tenant_id=run.tenant_id,
+            app_id=run.app_id,
+            workflow_id=run.workflow_id,
+            workflow_run_id=run.id,
+            triggered_from=WorkflowNodeExecutionTriggeredFrom.WORKFLOW_RUN,
+            index=1,
+            node_id=node_id,
+            node_type="tool",
+            title=node_id,
+            status=status,
+            created_by_role=run.created_by_role,
+            created_by=run.created_by,
+        )
+        execution.created_at = stopped_at - timedelta(seconds=age_seconds)
+        return execution
+
+    completed = node("completed", WorkflowNodeExecutionStatus.RUNNING, 5)
+    running = node("running", WorkflowNodeExecutionStatus.RUNNING, 4)
+    paused = node("paused", WorkflowNodeExecutionStatus.PAUSED, 3)
+    retry = node("retry", WorkflowNodeExecutionStatus.RETRY, age_seconds=-1)
+    other_run = node("other-run", WorkflowNodeExecutionStatus.RUNNING, 1)
+    other_run.workflow_run_id = "run-2"
+    other_tenant = node("other-tenant", WorkflowNodeExecutionStatus.RUNNING, 1)
+    other_tenant.tenant_id = "tenant-2"
+    sqlite_session.add_all([run, completed, running, paused, retry, other_run, other_tenant])
+    sqlite_session.commit()
+
+    # SQLite serializes writers. Use the same connection to finish a node just before the stop writes its history.
+    finished_at = stopped_at - timedelta(seconds=1)
+    worker_finished = False
+
+    def finish_node(connection: Connection, statement: object, *_args: object) -> None:
+        nonlocal worker_finished
+        if (
+            not worker_finished
+            and isinstance(statement, Update)
+            and statement.table.is_derived_from(WorkflowNodeExecutionModel.__table__)
+        ):
+            worker_finished = True
+            connection.execute(
+                update(WorkflowNodeExecutionModel)
+                .where(
+                    WorkflowNodeExecutionModel.tenant_id == run.tenant_id,
+                    WorkflowNodeExecutionModel.workflow_run_id == run.id,
+                    WorkflowNodeExecutionModel.id == completed.id,
+                )
+                .values(
+                    status=WorkflowNodeExecutionStatus.SUCCEEDED,
+                    outputs='{"answer":42}',
+                    finished_at=finished_at,
+                    elapsed_time=4.0,
+                )
+            )
+
+    repository = DifyAPISQLAlchemyWorkflowRunRepository(sqlite_session_factory)
+    engine = sqlite_session.get_bind()
+    event.listen(engine, "before_execute", finish_node)
+    try:
+        repository.stop_paused_workflow_task(tenant_id=run.tenant_id, app_id=run.app_id, task_id=task_id, owner=None)
+    finally:
+        event.remove(engine, "before_execute", finish_node)
+
+    sqlite_session.expire_all()
+    assert run.status == WorkflowExecutionStatus.STOPPED
+    assert completed.status == WorkflowNodeExecutionStatus.SUCCEEDED
+    assert completed.outputs_dict == {"answer": 42}
+    assert completed.error is None
+    assert completed.finished_at == finished_at
+    assert completed.elapsed_time == 4.0
+    for execution, elapsed in ((running, 4.0), (paused, 3.0), (retry, 0.0)):
+        assert execution.status == WorkflowNodeExecutionStatus.FAILED
+        assert execution.error == "User requested stop"
+        assert execution.finished_at == stopped_at
+        assert execution.elapsed_time == elapsed
+    assert other_run.status == other_tenant.status == WorkflowNodeExecutionStatus.RUNNING
 
 
 @pytest.mark.parametrize("owner", [(CreatorUserRole.ACCOUNT, "other-user"), (CreatorUserRole.END_USER, "account-1")])
