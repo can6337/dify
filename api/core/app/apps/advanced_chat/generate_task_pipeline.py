@@ -536,7 +536,12 @@ class AdvancedChatAppGenerateTaskPipeline(GraphRuntimeStateSupport):
         queue_message: WorkflowQueueMessage | MessageQueueMessage | None = None,
         **kwargs,
     ) -> Generator[StreamResponse]:
-        """Handle text chunk events."""
+        """Deliver only checked text, propagating evaluation failures before delivery.
+
+        Before workflow start the runner sends one direct reply and its own stop.
+        A replacement is then the only chunk, including for speech. Only a running
+        graph needs an output moderation stop.
+        """
         delta_text = event.text
         if delta_text is None:
             return
@@ -549,7 +554,9 @@ class AdvancedChatAppGenerateTaskPipeline(GraphRuntimeStateSupport):
             if handler is not None
             else (delta_text, None)
         )
-        if replacement is not None:
+        if replacement is not None and not self._workflow_run_id:
+            delta_text = replacement
+        elif replacement is not None:
             had_answer = bool(self._task_state.answer)
             self._task_state.answer = replacement
             if had_answer:
@@ -789,9 +796,16 @@ class AdvancedChatAppGenerateTaskPipeline(GraphRuntimeStateSupport):
         event: QueueStopEvent,
         *,
         graph_runtime_state: RuntimeState | None = None,
+        tts_publisher: AppGeneratorTTSPublisher | None = None,
+        queue_message: WorkflowQueueMessage | MessageQueueMessage | None = None,
         **kwargs,
     ) -> Generator[StreamResponse]:
-        """Handle stop events."""
+        """Finalize a stop after consuming the preceding text events.
+
+        A preset or annotation reply completes before the graph starts. Check its pending text
+        before delivery and persistence, propagating failures without completing the message.
+        A stopped graph retains only the answer already delivered.
+        """
         resolved_state = None
         if self._workflow_run_id:
             resolved_state = self._resolve_graph_runtime_state(graph_runtime_state)
@@ -818,9 +832,8 @@ class AdvancedChatAppGenerateTaskPipeline(GraphRuntimeStateSupport):
             QueueStopEvent.StopBy.INPUT_MODERATION,
             QueueStopEvent.StopBy.ANNOTATION_REPLY,
         ):
-            # When hitting input-moderation or annotation-reply, the workflow will not start
+            yield from self._flush_output_moderation(tts_publisher=tts_publisher, queue_message=queue_message)
             with self._database_session() as session:
-                # Save message
                 self._save_message(session=session)
             self._emit_message_trace()
 
@@ -1024,9 +1037,10 @@ class AdvancedChatAppGenerateTaskPipeline(GraphRuntimeStateSupport):
         self,
         tts_publisher: AppGeneratorTTSPublisher | None,
     ) -> Generator[StreamResponse]:
-        """
-        Process stream response using elegant Fluent Python patterns.
-        Maintains exact same functionality as original 57-if-statement version.
+        """Consume queued events through the first terminal event, propagating invocation failures.
+
+        Forward the source message and publisher to handlers that can deliver checked text,
+        including a direct reply's final stop.
         """
         for queue_message in self._base_task_pipeline.queue_manager.listen():
             event = queue_message.event
@@ -1062,7 +1076,7 @@ class AdvancedChatAppGenerateTaskPipeline(GraphRuntimeStateSupport):
                     break
 
                 case QueueStopEvent():
-                    yield from self._handle_stop_event(event, graph_runtime_state=None)
+                    yield from self._handle_stop_event(event, tts_publisher=tts_publisher, queue_message=queue_message)
                     break
 
                 # Handle all other events through elegant dispatch

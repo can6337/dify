@@ -4,6 +4,7 @@ from collections.abc import Callable, Generator
 from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from types import SimpleNamespace
+from typing import override
 from unittest import mock
 
 import pytest
@@ -14,7 +15,7 @@ from sqlalchemy import event as sqlalchemy_event
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
-from core.app.app_config.entities import AppAdditionalFeatures, WorkflowUIBasedAppConfig
+from core.app.app_config.entities import AppAdditionalFeatures, SensitiveWordAvoidanceEntity, WorkflowUIBasedAppConfig
 from core.app.apps.advanced_chat import generate_task_pipeline as pipeline_module
 from core.app.apps.advanced_chat.generate_task_pipeline import (
     AdvancedChatAppGenerateTaskPipeline,
@@ -22,8 +23,11 @@ from core.app.apps.advanced_chat.generate_task_pipeline import (
     MessageSnapshot,
     WorkflowSnapshot,
 )
+from core.app.apps.base_app_queue_manager import PublishFrom
+from core.app.apps.message_based_app_queue_manager import MessageBasedAppQueueManager
 from core.app.entities.app_invoke_entities import AdvancedChatAppGenerateEntity, InvokeFrom
 from core.app.entities.queue_entities import (
+    MessageQueueMessage,
     QueueAdvancedChatMessageEndEvent,
     QueueAnnotationReplyEvent,
     QueueErrorEvent,
@@ -54,15 +58,19 @@ from core.app.entities.task_entities import (
     AdvancedChatPausedBlockingResponse,
     AnnotationReply,
     AnnotationReplyAccount,
+    ChatbotAppBlockingResponse,
+    ErrorStreamResponse,
     HumanInputRequiredResponse,
     MessageAudioStreamResponse,
     MessageEndStreamResponse,
+    MessageStreamResponse,
     PingStreamResponse,
     ReasoningChunkStreamResponse,
     StreamEvent,
     WorkflowFinishStreamResponse,
     WorkflowTaskState,
 )
+from core.base.tts import AppGeneratorTTSPublisher
 from core.base.tts.app_generator_tts_publisher import AudioTrunk
 from core.moderation.base import ModerationAction, ModerationOutputsResult
 from core.moderation.output_moderation import ModerationRule, OutputModeration
@@ -70,6 +78,7 @@ from core.workflow.file_reference import build_file_reference
 from core.workflow.nodes.human_input.entities import UserActionConfig
 from core.workflow.nodes.human_input.pause_reason import DifyHITLEventType, HumanInputRequired
 from core.workflow.system_variables import build_system_variables
+from extensions.ext_code_based_extension import code_based_extension
 from graphon.enums import BuiltinNodeTypes, WorkflowExecutionStatus, WorkflowType
 from graphon.file import FileTransferMethod, FileType
 from graphon.model_runtime.entities.llm_entities import LLMUsage
@@ -84,6 +93,7 @@ from repositories.file.upload_file_repository import UploadFileRepository
 from repositories.sqlalchemy_api_workflow_run_repository import DifyAPISQLAlchemyWorkflowRunRepository
 from services.errors.file import UploadFileReferenceNotFoundError
 from services.knowledge.entities.citation import RetrievalSourceMetadata
+from services.moderation_invocation_errors import ModerationUnavailableInvocationError
 from tests.helpers.unit.model_factories import make_upload_file
 from tests.workflow_test_utils import build_test_variable_pool
 
@@ -358,13 +368,19 @@ def _recording_commits(timeline: list[str]) -> Generator[None]:
         sqlalchemy_event.remove(Session, "after_commit", record_commit)
 
 
-def _make_pipeline(message: MessageSnapshot | None = None) -> AdvancedChatAppGenerateTaskPipeline:
+def _make_pipeline(
+    message: MessageSnapshot | None = None,
+    *,
+    stream: bool = False,
+    moderation: SensitiveWordAvoidanceEntity | None = None,
+) -> AdvancedChatAppGenerateTaskPipeline:
     """Build a real pipeline for a fresh message or a persisted pause snapshot."""
     app_config = WorkflowUIBasedAppConfig(
         tenant_id="tenant",
         app_id="app",
         app_mode=AppMode.ADVANCED_CHAT,
         additional_features=AppAdditionalFeatures(),
+        sensitive_word_avoidance=moderation,
         variables=[],
         workflow_id="workflow-id",
     )
@@ -375,7 +391,7 @@ def _make_pipeline(message: MessageSnapshot | None = None) -> AdvancedChatAppGen
         query="hello",
         files=[],
         user_id="user",
-        stream=False,
+        stream=stream,
         invoke_from=InvokeFrom.WEB_APP,
         extras={},
         trace_scope=None,
@@ -397,11 +413,18 @@ def _make_pipeline(message: MessageSnapshot | None = None) -> AdvancedChatAppGen
     pipeline = AdvancedChatAppGenerateTaskPipeline(
         application_generate_entity=application_generate_entity,
         workflow=workflow,
-        queue_manager=SimpleNamespace(invoke_from=InvokeFrom.WEB_APP, graph_runtime_state=None),
+        queue_manager=MessageBasedAppQueueManager(
+            task_id=application_generate_entity.task_id,
+            user_id=application_generate_entity.user_id,
+            invoke_from=application_generate_entity.invoke_from,
+            conversation_id=conversation.id,
+            app_mode=conversation.mode,
+            message_id=message.id,
+        ),
         conversation=conversation,
         message=message,
         user=user,
-        stream=False,
+        stream=stream,
         dialogue_count=1,
         draft_var_saver_factory=lambda **kwargs: None,
     )
@@ -409,7 +432,10 @@ def _make_pipeline(message: MessageSnapshot | None = None) -> AdvancedChatAppGen
     return pipeline
 
 
-def _persist_message(session: Session, *, message_id: str = "message-id") -> Message:
+def _persist_message(
+    session: Session, *, message_id: str = "message-id", status: MessageStatus = MessageStatus.PAUSED
+) -> Message:
+    """Commit an empty message in the initial state for the turn under test."""
     message = Message(
         app_id="app",
         model_provider="provider",
@@ -435,7 +461,7 @@ def _persist_message(session: Session, *, message_id: str = "message-id") -> Mes
         from_end_user_id="end-user",
         from_account_id=None,
         app_mode=AppMode.ADVANCED_CHAT,
-        status=MessageStatus.PAUSED,
+        status=status,
     )
     message.id = message_id
     session.add(message)
@@ -540,12 +566,195 @@ def test_pause_flushes_moderation_tail_before_delivery_and_restores_the_saved_an
     assert resumed._task_state.answer == expected
 
 
-class _RecordingTTSPublisher:
-    def __init__(self) -> None:
-        self.messages: list[WorkflowQueueMessage] = []
+class _RecordingTTSPublisher(AppGeneratorTTSPublisher):
+    """Record speech inputs without starting a background audio worker."""
 
-    def publish(self, message: WorkflowQueueMessage) -> None:
+    def __init__(self) -> None:
+        self.messages: list[WorkflowQueueMessage | MessageQueueMessage] = []
+
+    @override
+    def publish(self, message: WorkflowQueueMessage | MessageQueueMessage | None, /) -> None:
+        assert message is not None
         self.messages.append(message)
+
+
+def _queue_direct_reply(
+    pipeline: AdvancedChatAppGenerateTaskPipeline, stopped_by: QueueStopEvent.StopBy, text: str
+) -> None:
+    """Publish the runner's text and stop events for a turn that never started a graph."""
+    queue = pipeline._base_task_pipeline.queue_manager
+    queue.publish(QueueTextChunkEvent(text=text), PublishFrom.APPLICATION_MANAGER)
+    queue.publish(QueueStopEvent(stopped_by=stopped_by), PublishFrom.APPLICATION_MANAGER)
+
+
+# spec: workflow-execution/input-moderation-annotation-match-and-output-moderation-govern-chatflow-replies
+def test_direct_reply_streams_and_saves_only_checked_text_once(
+    sqlite_session: Session, config_overrides: Callable[..., None]
+) -> None:
+    config_overrides(MODERATION_BUFFER_SIZE=300)
+    checked: list[str] = []
+
+    def evaluate(text: str) -> ModerationOutputsResult:
+        checked.append(text)
+        if text.startswith("sensitive"):
+            return ModerationOutputsResult(flagged=True, action=ModerationAction.OVERRIDDEN, text="masked")
+        return ModerationOutputsResult(
+            flagged="blocked" in text, action=ModerationAction.DIRECT_OUTPUT, preset_response="Refused"
+        )
+
+    cases = (
+        (QueueStopEvent.StopBy.INPUT_MODERATION, "Try again", "Try again"),
+        (QueueStopEvent.StopBy.ANNOTATION_REPLY, "Welcome", "Welcome"),
+        (QueueStopEvent.StopBy.ANNOTATION_REPLY, "blocked", "Refused"),
+        (QueueStopEvent.StopBy.ANNOTATION_REPLY, "sensitive", "masked"),
+        (QueueStopEvent.StopBy.ANNOTATION_REPLY, "sensitive".ljust(300), "masked"),
+        (QueueStopEvent.StopBy.ANNOTATION_REPLY, "x" * 300, "x" * 300),
+    )
+    for index, (reason, text, expected) in enumerate(cases):
+        checked.clear()
+        message = _persist_message(sqlite_session, message_id=f"message-{index}", status=MessageStatus.NORMAL)
+        pipeline = _make_pipeline(MessageSnapshot.from_message(message), stream=True)
+        pipeline._base_task_pipeline.output_moderation_handler = OutputModeration(
+            tenant_id="tenant", app_id="app", rule=ModerationRule(type="api", config={}), output_evaluator=evaluate
+        )
+        _queue_direct_reply(pipeline, reason, text)
+        publisher = _RecordingTTSPublisher()
+
+        responses = list(pipeline._process_stream_response(tts_publisher=publisher))
+
+        assert [response.event for response in responses] == [StreamEvent.MESSAGE, StreamEvent.MESSAGE_END]
+        assert isinstance(responses[0], MessageStreamResponse)
+        assert responses[0].answer == expected
+        assert [item.event for item in publisher.messages] == [QueueTextChunkEvent(text=expected)]
+        assert checked == [text]
+        sqlite_session.refresh(message)
+        assert message.answer == expected
+        assert message.workflow_run_id is None
+
+
+# spec: workflow-execution/input-moderation-annotation-match-and-output-moderation-govern-chatflow-replies
+def test_direct_reply_replacement_waits_for_the_runner_stop(
+    sqlite_session: Session, config_overrides: Callable[..., None]
+) -> None:
+    config_overrides(MODERATION_BUFFER_SIZE=7)
+    message = _persist_message(sqlite_session, status=MessageStatus.NORMAL)
+    pipeline = _make_pipeline(stream=True)
+    pipeline._base_task_pipeline.output_moderation_handler = OutputModeration(
+        tenant_id="tenant",
+        app_id="app",
+        rule=ModerationRule(type="api", config={}),
+        output_evaluator=lambda _: ModerationOutputsResult(
+            flagged=True, action=ModerationAction.DIRECT_OUTPUT, preset_response="Refused"
+        ),
+    )
+    queue = pipeline._base_task_pipeline.queue_manager
+    publisher = _RecordingTTSPublisher()
+    responses = pipeline._process_stream_response(tts_publisher=publisher)
+
+    # The consumer can check the entire chunk between the runner's two publishes.
+    queue.publish(QueueTextChunkEvent(text="blocked"), PublishFrom.APPLICATION_MANAGER)
+    first = next(responses)
+    queue.publish(QueueStopEvent(stopped_by=QueueStopEvent.StopBy.INPUT_MODERATION), PublishFrom.APPLICATION_MANAGER)
+
+    assert isinstance(first, MessageStreamResponse)
+    assert first.answer == "Refused"
+    assert [response.event for response in responses] == [StreamEvent.MESSAGE_END]
+    sqlite_session.refresh(message)
+    assert message.answer == "Refused"
+    assert [item.event for item in publisher.messages] == [QueueTextChunkEvent(text="Refused")]
+
+
+# spec: workflow-execution/input-moderation-annotation-match-and-output-moderation-govern-chatflow-replies
+def test_direct_reply_blocking_response_matches_saved_answer(sqlite_session: Session) -> None:
+    code_based_extension.init()
+    cases = (
+        (QueueStopEvent.StopBy.INPUT_MODERATION, "Try again", True, "Try again"),
+        (QueueStopEvent.StopBy.ANNOTATION_REPLY, "Welcome", True, "Welcome"),
+        (QueueStopEvent.StopBy.ANNOTATION_REPLY, "blocked", True, "Refused"),
+        (QueueStopEvent.StopBy.ANNOTATION_REPLY, "blocked", False, "blocked"),
+    )
+    for index, (reason, text, enabled, expected) in enumerate(cases):
+        message = _persist_message(sqlite_session, message_id=f"message-{index}", status=MessageStatus.NORMAL)
+        rule = SensitiveWordAvoidanceEntity(
+            type="keywords",
+            config={
+                "keywords": "blocked",
+                "inputs_config": {"enabled": True, "preset_response": "Try again"},
+                "outputs_config": {"enabled": enabled, "preset_response": "Refused"},
+            },
+        )
+        pipeline = _make_pipeline(MessageSnapshot.from_message(message), moderation=rule)
+        _queue_direct_reply(pipeline, reason, text)
+
+        response = pipeline.process()
+
+        assert isinstance(response, ChatbotAppBlockingResponse)
+        sqlite_session.refresh(message)
+        assert response.data.answer == message.answer == expected
+
+
+def test_direct_reply_does_not_expose_unchecked_text_on_moderation_failure(sqlite_session: Session) -> None:
+    def unavailable(_text: str) -> ModerationOutputsResult:
+        raise ModerationUnavailableInvocationError()
+
+    for stream in (True, False):
+        message = _persist_message(sqlite_session, message_id=f"message-{stream}", status=MessageStatus.NORMAL)
+        pipeline = _make_pipeline(MessageSnapshot.from_message(message), stream=stream)
+        pipeline._base_task_pipeline.output_moderation_handler = OutputModeration(
+            tenant_id="tenant", app_id="app", rule=ModerationRule(type="api", config={}), output_evaluator=unavailable
+        )
+        _queue_direct_reply(pipeline, QueueStopEvent.StopBy.ANNOTATION_REPLY, "unchecked")
+
+        if stream:
+            publisher = _RecordingTTSPublisher()
+            responses = list(pipeline._process_stream_response(tts_publisher=publisher))
+            assert len(responses) == 1
+            assert isinstance(responses[0], ErrorStreamResponse)
+            assert isinstance(responses[0].err, ModerationUnavailableInvocationError)
+            assert publisher.messages == []
+        else:
+            with pytest.raises(ModerationUnavailableInvocationError):
+                pipeline.process()
+
+        sqlite_session.refresh(message)
+        assert message.status == MessageStatus.ERROR
+        assert message.answer == ""
+
+
+def test_stopped_workflow_discards_unchecked_tail(
+    sqlite_session: Session, config_overrides: Callable[..., None]
+) -> None:
+    config_overrides(MODERATION_BUFFER_SIZE=8)
+    message = _persist_message(sqlite_session, status=MessageStatus.NORMAL)
+    pipeline = _make_pipeline(stream=True)
+    pipeline._base_task_pipeline.output_moderation_handler = OutputModeration(
+        tenant_id="tenant", app_id="app", rule=ModerationRule(type="api", config={}), output_evaluator=lambda _: None
+    )
+    queue = pipeline._base_task_pipeline.queue_manager
+    queue.graph_runtime_state = RuntimeState(
+        workflow_id="workflow-id",
+        variable_pool=build_test_variable_pool(variables=build_system_variables(workflow_execution_id="run-id")),
+        start_at=0.0,
+    )
+    queue.publish(QueueWorkflowStartedEvent(), PublishFrom.APPLICATION_MANAGER)
+    queue.publish(QueueTextChunkEvent(text="approved"), PublishFrom.APPLICATION_MANAGER)
+    queue.publish(QueueTextChunkEvent(text="pending"), PublishFrom.APPLICATION_MANAGER)
+    queue.publish(QueueStopEvent(stopped_by=QueueStopEvent.StopBy.USER_MANUAL), PublishFrom.APPLICATION_MANAGER)
+
+    responses = list(pipeline._process_stream_response())
+
+    assert [response.event for response in responses] == [
+        StreamEvent.WORKFLOW_STARTED,
+        StreamEvent.MESSAGE,
+        StreamEvent.WORKFLOW_FINISHED,
+        StreamEvent.MESSAGE_END,
+    ]
+    assert isinstance(responses[1], MessageStreamResponse)
+    assert responses[1].answer == "approved"
+    assert isinstance(responses[2], WorkflowFinishStreamResponse)
+    assert responses[2].data.status == WorkflowExecutionStatus.STOPPED
+    sqlite_session.refresh(message)
+    assert message.answer == "approved"
 
 
 @pytest.mark.parametrize(
