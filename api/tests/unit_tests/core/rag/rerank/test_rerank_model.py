@@ -101,6 +101,22 @@ def rerank_runner(mock_model_instance: MagicMock, sqlite_session: Session) -> Re
 
 
 class TestRerankModelRunner:
+    def test_empty_candidates_still_require_a_valid_model(
+        self, rerank_runner: RerankModelRunner, mock_model_instance: MagicMock
+    ) -> None:
+        mock_model_instance.get_model_schema.side_effect = ValueError("model schema not found")
+
+        with pytest.raises(ValueError, match="model schema not found"):
+            rerank_runner.run("query", [])
+
+    def test_nonempty_rerank_failure_propagates(
+        self, rerank_runner: RerankModelRunner, mock_model_instance: MagicMock
+    ) -> None:
+        mock_model_instance.invoke_rerank.side_effect = ValueError("provider rejected request")
+
+        with pytest.raises(ValueError, match="provider rejected request"):
+            rerank_runner.run("query", [_document("candidate", doc_id="doc1")])
+
     def test_sorts_by_model_score_without_changing_source_documents(
         self, rerank_runner: RerankModelRunner, mock_model_instance: MagicMock
     ) -> None:
@@ -248,6 +264,28 @@ class TestRerankModelRunnerMultimodal:
         )
         mock_model_instance.invoke_multimodal_rerank.assert_not_called()
 
+    def test_text_query_with_only_inaccessible_images_skips_both_providers(
+        self, rerank_runner: RerankModelRunner, mock_model_instance: MagicMock
+    ) -> None:
+        documents = [_document("image", doc_id="unauthorized-image", doc_type=DocType.IMAGE)]
+        mock_model_instance.invoke_rerank.return_value = _rerank_result()
+
+        assert rerank_runner.run("python", documents) == []
+
+        mock_model_instance.invoke_rerank.assert_not_called()
+        mock_model_instance.invoke_multimodal_rerank.assert_not_called()
+
+    def test_authorized_image_query_without_candidates_skips_reranking(
+        self, rerank_runner: RerankModelRunner, mock_model_instance: MagicMock, sqlite_session: Session
+    ) -> None:
+        _add_query_file(sqlite_session)
+        mock_model_instance.invoke_multimodal_rerank.return_value = _rerank_result()
+
+        with patch("core.rag.rerank.rerank_model.storage.load_once", return_value=b"png"):
+            assert rerank_runner.run(QUERY_FILE_ID, [], query_type=QueryType.IMAGE_QUERY) == []
+
+        mock_model_instance.invoke_multimodal_rerank.assert_not_called()
+
     def test_image_query_sends_deduplicated_text_and_external_candidates(
         self, rerank_runner: RerankModelRunner, mock_model_instance: MagicMock, sqlite_session: Session
     ) -> None:
@@ -334,7 +372,8 @@ class TestRerankModelRunnerMultimodal:
             if session is not sqlite_session:
                 session_closed = True
 
-        rerank_result = _rerank_result()
+        documents = [_document("candidate", doc_id="doc1")]
+        rerank_result = _rerank_result((0, "candidate", 0.9))
 
         def load_after_session_close(_key: str) -> bytes:
             assert session_closed
@@ -350,14 +389,14 @@ class TestRerankModelRunnerMultimodal:
             with patch("core.rag.rerank.rerank_model.storage.load_once", side_effect=load_after_session_close):
                 result, unique_documents = rerank_runner.fetch_multimodal_rerank(
                     query=QUERY_FILE_ID,
-                    documents=[],
+                    documents=documents,
                     query_type=QueryType.IMAGE_QUERY,
                 )
         finally:
             event.remove(Session, "after_transaction_end", mark_session_closed)
 
         assert result == rerank_result
-        assert unique_documents == []
+        assert unique_documents == documents
 
     def test_missing_query_image_is_rejected(self, rerank_runner: RerankModelRunner) -> None:
         with pytest.raises(ValueError, match="Upload file not found for query"):

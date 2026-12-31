@@ -78,6 +78,12 @@ Classic hit tests and workflow retrieval SHALL respect applicable metadata filte
 - **WHEN** the member runs a hit test and then an equivalent workflow query
 - **THEN** the test returns no hits without adding a query history entry and the workflow supplies no sources
 
+#### Scenario: No library returns a match for reranking
+
+- **GIVEN** a workflow searches multiple classic knowledge bases with a valid reranking model
+- **WHEN** every search succeeds but returns no candidates
+- **THEN** the workflow receives an empty result without sending a scoring request to the reranking model
+
 #### Scenario: A stale match points outside the library
 
 - **GIVEN** a stored match refers to a segment owned by a different dataset

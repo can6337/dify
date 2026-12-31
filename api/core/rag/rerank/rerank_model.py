@@ -156,13 +156,12 @@ class RerankModelRunner(BaseRerankRunner):
         score_threshold: float | None = None,
         top_n: int | None = None,
     ) -> tuple[RerankResult, list[Document]]:
-        """
-        Fetch text rerank
-        :param query: search query
-        :param documents: documents for reranking
-        :param score_threshold: score threshold
-        :param top_n: top n
-        :return:
+        """Score eligible text candidates with the configured model.
+
+        Preconditions: the query is text and candidates may include images.
+        Postconditions: return scores and their corresponding unique inputs. If no
+        text inputs remain, return an empty result without invoking the provider.
+        Provider errors propagate for nonempty requests.
         """
         docs = []
         document_identities: set[tuple[str | None, str]] = set()
@@ -181,6 +180,9 @@ class RerankModelRunner(BaseRerankRunner):
                     docs.append(document.page_content)
                     unique_documents.append(document)
 
+        if not docs:
+            return RerankResult(model=self.rerank_model_instance.model_name, docs=[]), []
+
         rerank_result = self.rerank_model_instance.invoke_rerank(
             query=query, docs=docs, score_threshold=score_threshold, top_n=top_n
         )
@@ -194,17 +196,13 @@ class RerankModelRunner(BaseRerankRunner):
         top_n: int | None = None,
         query_type: QueryType = QueryType.TEXT_QUERY,
     ) -> tuple[RerankResult, list[Document]]:
-        """
-        Score a mixed candidate list with a vision-capable reranker.
+        """Score a mixed candidate list with a vision-capable reranker.
 
-        A text query needs no query upload. Only images in the caller's retrieval
-        scope may be loaded. Without an eligible image, keep the text-only path.
-        :param query: search query
-        :param documents: documents for reranking
-        :param score_threshold: score threshold
-        :param top_n: top n
-        :param query_type: query type
-        :return: rerank result
+        Preconditions: the query is text or an accessible upload ID. Only images
+        in the caller's retrieval scope may be loaded.
+        Postconditions: text queries without eligible images use text scoring.
+        An empty candidate set skips scoring but still requires a valid query.
+        File access and provider errors propagate.
         """
         if query_type not in (QueryType.TEXT_QUERY, QueryType.IMAGE_QUERY):
             raise ValueError(f"Query type {query_type} is not supported")
@@ -279,6 +277,9 @@ class RerankModelRunner(BaseRerankRunner):
                 content=file_query,
                 content_type=DocType.IMAGE,
             )
+        if not docs:
+            return RerankResult(model=self.rerank_model_instance.model_name, docs=[]), []
+
         rerank_result = self.rerank_model_instance.invoke_multimodal_rerank(
             query=query_input, docs=docs, score_threshold=score_threshold, top_n=top_n
         )

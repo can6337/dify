@@ -13,8 +13,12 @@ from sqlalchemy import Engine, event
 from sqlalchemy.orm import Session, sessionmaker
 
 from controllers.inner_api import bp as inner_api_bp
+from core.model_manager import ModelManager
 from extensions.application_services.knowledge import KnowledgeServices
 from extensions.ext_application_services import ApplicationServices
+from graphon.model_runtime.entities.common_entities import I18nObject
+from graphon.model_runtime.entities.model_entities import AIModelEntity, FetchFrom, ModelType
+from graphon.model_runtime.entities.rerank_entities import RerankDocument, RerankResult
 from models.dataset import ExternalKnowledgeApis, ExternalKnowledgeBindings
 from repositories.knowledge.external_repository import SQLAlchemyExternalKnowledgeRepository
 from repositories.knowledge.retrieval_source_repository import SQLAlchemyRetrievalRepository
@@ -25,7 +29,7 @@ from services.errors.knowledge_retrieval import (
     InnerKnowledgeRetrieveExternalError,
     InnerKnowledgeRetrieveRateLimitError,
 )
-from services.knowledge.entities.external import ExternalKnowledgeApiSetting
+from services.knowledge.entities.external import ExternalKnowledgeApiSetting, ExternalRetrievalCandidate
 from services.knowledge.entities.inner_retrieval import InnerKnowledgeRetrieveResult, InnerKnowledgeRetrieveUsage
 from services.knowledge.entities.retrieval import Source, SourceMetadata
 from services.knowledge.external.adapters import ExternalKnowledgeGateway
@@ -257,6 +261,70 @@ def test_inner_entry_releases_validation_connections_before_external_http(
         assert response.get_json()["results"] == []
     else:
         assert response.get_json()["results"][0]["content"] == "Pricing information"
+
+
+# spec: classic-knowledge-retrieval/no-library-returns-a-match-for-reranking
+def test_multiple_retrieval_only_reranks_when_a_dataset_matches(
+    inner_api_app: Flask,
+    sqlite_session_factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dataset_ids = ["dataset-1", "dataset-2"]
+    with sqlite_session_factory.begin() as session:
+        session.add(make_app())
+        session.add_all(make_dataset(dataset_id=dataset_id, provider="external") for dataset_id in dataset_ids)
+
+    searched: list[str] = []
+    invocations: list[tuple[list[str], int]] = []
+
+    def retrieve(_self: object, *, dataset_id: str, query: str, **_kwargs: object) -> list[ExternalRetrievalCandidate]:
+        searched.append(dataset_id)
+        if query == "pricing" and dataset_id == "dataset-1":
+            return [ExternalRetrievalCandidate(content="Plan details", score=0.5, title="Pricing", metadata={})]
+        return []
+
+    class Reranker:
+        model_name = "rank"
+
+        def get_model_schema(self) -> AIModelEntity:
+            return AIModelEntity(
+                model=self.model_name,
+                label=I18nObject(en_US="Rank"),
+                model_type=ModelType.RERANK,
+                fetch_from=FetchFrom.PREDEFINED_MODEL,
+                model_properties={},
+            )
+
+        def invoke_rerank(self, *, docs: list[str], top_n: int, **_kwargs: object) -> RerankResult:
+            invocations.append((docs, top_n))
+            if not docs:
+                raise ValueError("Reranking requires at least one document")
+            return RerankResult(model=self.model_name, docs=[RerankDocument(index=0, text=docs[0], score=0.9)])
+
+    monkeypatch.setattr(ExternalDatasetRetrievalService, "retrieve", retrieve)
+    monkeypatch.setattr(ModelManager, "get_model_instance", lambda _self, **_kwargs: Reranker())
+    payload = _payload()
+    payload["dataset_ids"] = dataset_ids
+    payload["retrieval"] = {
+        "mode": "multiple",
+        "top_k": 4,
+        "reranking_enable": True,
+        "reranking_model": {"provider": "test-provider", "model": "rank"},
+    }
+    with _plugin_inner_auth(), inner_api_app.test_client() as client:
+        response = client.post("/inner/api/knowledge/retrieve", json=payload, headers=_headers())
+
+        assert sorted(searched) == dataset_ids
+        assert response.status_code == 200
+        assert response.get_json()["results"] == []
+        assert invocations == []
+
+        payload["query"] = "pricing"
+        response = client.post("/inner/api/knowledge/retrieve", json=payload, headers=_headers())
+
+    assert response.status_code == 200
+    assert invocations == [(["Plan details"], 1)]
+    assert response.get_json()["results"][0]["metadata"]["score"] == 0.9
 
 
 class TestInnerKnowledgeRetrieveApi:
