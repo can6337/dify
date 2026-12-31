@@ -76,6 +76,12 @@ Every secret environment variable value in workflow or node inputs, process data
 - **WHEN** the node fails before those details finish saving
 - **THEN** the node trace SHALL keep the failure, its recorded details and its completion time
 
+#### Scenario: An expired External Agent wait stays failed
+
+- **GIVEN** a workflow runs out of time while waiting for an External Agent and both the run and its waiting node have failed
+- **WHEN** an earlier update reports that the run or the node is still active or paused
+- **THEN** history SHALL keep the failure reason and finish time for both, without presenting the run as resumable or stopped by the user
+
 ### Requirement: Compute timezone-aligned daily workflow statistics for published app runs
 
 Workflow Statistics SHALL report daily run count, distinct callers, total tokens, and (for Workflow apps only) average interactions per caller, counting published app runs while excluding draft debugging runs. Start and end timestamps SHALL be interpreted in the authenticated Console user's profile timezone (rejecting invalid or reversed ranges), applied with an inclusive start and exclusive end, and grouped by calendar date in that timezone while omitting zero-run days.

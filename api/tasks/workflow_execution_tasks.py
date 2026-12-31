@@ -14,12 +14,12 @@ from sqlalchemy import select
 
 from core.db.session_factory import session_factory
 from enums.creator import CreatorUserRole
-from graphon.enums import WorkflowExecutionStatus
 from graphon.workflow_type_encoder import WorkflowRuntimeTypeConverter
 from models import WorkflowRun
 from models.enums import WorkflowRunTriggeredFrom
 from repositories.entities.workflow_execution import WorkflowExecution, serialize_connection_context
 from repositories.workflow.upload_file_references import lock_new_workflow_upload_file_references
+from repositories.workflow_run_control import has_terminal_stop
 
 logger = logging.getLogger(__name__)
 
@@ -156,10 +156,8 @@ def _create_workflow_run_from_execution(
 
 
 def _update_workflow_run_from_execution(workflow_run: WorkflowRun, execution: WorkflowExecution):
-    """
-    Update a WorkflowRun database model from a WorkflowExecution domain entity.
-    """
-    if workflow_run.stop_requested_at is not None and workflow_run.status == WorkflowExecutionStatus.STOPPED:
+    """Apply a queued update to a locked run unless cancellation or expiry already finalized it."""
+    if has_terminal_stop(workflow_run):
         return
     if execution.connection_context is not None and execution.workflow_id != workflow_run.workflow_id:
         raise ValueError("Connection context does not match the workflow execution identity.")

@@ -1,4 +1,4 @@
-"""Keep delayed execution history consistent with durable workflow cancellation."""
+"""Keep delayed execution history consistent with cancellation and External Agent expiry."""
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -9,16 +9,29 @@ from libs.datetime_utils import ensure_naive_utc
 from models.workflow import WorkflowNodeExecutionModel, WorkflowRun
 
 
+def has_terminal_stop(run: WorkflowRun) -> bool:
+    """Return whether a persisted stop decision takes precedence over later history writes.
+
+    User cancellation records STOPPED. External Agent budget expiry records
+    FAILED with the same stop marker. An ordinary failure has no such marker.
+    """
+    return run.stop_requested_at is not None and run.status in (
+        WorkflowExecutionStatus.STOPPED,
+        WorkflowExecutionStatus.FAILED,
+    )
+
+
 def get_stopped_workflow_run(
     session: Session, *, tenant_id: str, workflow_run_id: str | None, lock: bool = False
 ) -> WorkflowRun | None:
+    """Return the scoped run only after a durable stop or expiry, locking it first if requested."""
     if workflow_run_id is None:
         return None
     statement = select(WorkflowRun).where(WorkflowRun.tenant_id == tenant_id, WorkflowRun.id == workflow_run_id)
     if lock:
         statement = statement.with_for_update()
     run = session.scalar(statement)
-    if run is not None and run.status == WorkflowExecutionStatus.STOPPED and run.stop_requested_at is not None:
+    if run is not None and has_terminal_stop(run):
         return run
     return None
 

@@ -29,7 +29,7 @@ from libs.datetime_utils import naive_utc_now
 from models import Account, EndUser, Tenant, WorkflowRun
 from models.enums import EndUserType, WorkflowRunTriggeredFrom
 from models.tools import ToolFile
-from models.workflow import WorkflowNodeExecutionTriggeredFrom
+from models.workflow import WorkflowNodeExecutionModel, WorkflowNodeExecutionTriggeredFrom
 from models.workflow import WorkflowType as ModelWorkflowType
 from repositories.entities.workflow_execution import WorkflowExecution as TimedWorkflowExecution
 from repositories.sqlalchemy_api_workflow_run_repository import DifyAPISQLAlchemyWorkflowRunRepository
@@ -437,6 +437,83 @@ class TestWorkflowControlPersistenceCases:
         store._use_pg_protocol = True
         mocker.patch.object(store, "put_log")
         return store
+
+    @staticmethod
+    # spec: workflow-runs-and-retention/an-expired-external-agent-wait-stays-failed
+    def test_delayed_pause_cannot_revive_an_expired_agent_wait(
+        sqlite_session_factory: sessionmaker[Session], logstore: AliyunLogStore, mocker: MockerFixture
+    ) -> None:
+        user = _make_account(tenant_id="tenant-1")
+        run = TimedWorkflowExecution(
+            id_="run-1",
+            workflow_id="workflow-1",
+            workflow_type=WorkflowType.WORKFLOW,
+            workflow_version="1",
+            graph={},
+            inputs={},
+            started_at=datetime(2026, 1, 1),
+            status=WorkflowExecutionStatus.PAUSED,
+        )
+        writer = _repository(sqlite_session_factory, user, tenant_id="tenant-1", app_id="app-1")
+        writer.save_synchronously(run)
+        node = WorkflowNodeExecution(
+            id="node-1",
+            workflow_id=run.workflow_id,
+            workflow_execution_id=run.id_,
+            index=1,
+            node_id="external",
+            node_type="agent",
+            title="Agent",
+            created_at=run.started_at,
+            status=WorkflowNodeExecutionStatus.PAUSED,
+        )
+        node_writer = SQLAlchemyWorkflowNodeExecutionRepository(
+            session_factory=sqlite_session_factory,
+            tenant_id="tenant-1",
+            user=user,
+            app_id="app-1",
+            triggered_from=WorkflowNodeExecutionTriggeredFrom.WORKFLOW_RUN,
+            files=build_file_service(session_factory=sqlite_session_factory),
+        )
+        node_writer.save_synchronously(node)
+
+        # The external deadline sweep commits both failures before the graph publishes its pause.
+        deadline = datetime(2026, 1, 1, 1)
+        reason = "Workflow logical budget expired before external result consumption."
+        with sqlite_session_factory.begin() as session:
+            expired = session.get_one(WorkflowRun, run.id_)
+            expired.status = WorkflowExecutionStatus.FAILED
+            expired.stop_requested_at = expired.finished_at = deadline
+            expired.error = reason
+            caller = session.get_one(WorkflowNodeExecutionModel, node.id)
+            caller.status = WorkflowNodeExecutionStatus.FAILED
+            caller.finished_at = deadline
+            caller.error = reason
+
+        node_writer.save_synchronously(node)
+        writer.save_synchronously(run)
+        with sqlite_session_factory.begin() as session:
+            _update_workflow_run_from_execution(session.get_one(WorkflowRun, run.id_), run)
+
+        put_log = mocker.patch.object(logstore, "put_log")
+        LogstoreWorkflowExecutionRepository(
+            session_factory=sqlite_session_factory,
+            tenant_id="tenant-1",
+            user=user,
+            app_id="app-1",
+            triggered_from=WorkflowRunTriggeredFrom.APP_RUN,
+        ).save(run)
+        fields = dict(put_log.call_args.args[1])
+        assert (fields["status"], fields["error_message"]) == ("failed", reason)
+        with sqlite_session_factory() as session:
+            saved = session.get_one(WorkflowRun, run.id_)
+            trace = session.get_one(WorkflowNodeExecutionModel, node.id)
+            assert (saved.status, saved.error, saved.finished_at) == (WorkflowExecutionStatus.FAILED, reason, deadline)
+            assert (trace.status, trace.error, trace.finished_at) == (
+                WorkflowNodeExecutionStatus.FAILED,
+                reason,
+                deadline,
+            )
 
     @staticmethod
     @pytest.mark.parametrize("backend", ["sql", "celery", "logstore"])
