@@ -186,6 +186,52 @@ def test_history_loads_related_records_per_page_without_mixing_messages(
     assert reads[1] == reads[0]
 
 
+# spec: explore-installed-apps/reloading-an-installed-chat-restores-the-current-rating
+def test_installed_chat_history_reflects_the_members_rating_after_reload(
+    sqlite_session_factory: sessionmaker[Session], installation: InstalledAppRef
+) -> None:
+    with sqlite_session_factory.begin() as session:
+        conversation = _conversation(session, installation)
+        message = _message(session, conversation)
+        reviewed = _message(session, conversation, created_at=_TIME + timedelta(seconds=1))
+        _feedback(session, reviewed, source=FeedbackFromSource.ADMIN)
+        both = _message(session, conversation, created_at=_TIME + timedelta(seconds=2))
+        _feedback(session, both, source=FeedbackFromSource.USER)
+        own = _feedback(session, both, source=FeedbackFromSource.ADMIN)
+        own.from_account_id = _ACCOUNT_ID
+        own.rating = FeedbackRating.DISLIKE
+
+    repository = MessageRepository(session_factory=sqlite_session_factory)
+    actor = MessageAccount(account_id=_ACCOUNT_ID)
+
+    def read_ratings(installed_app: InstalledAppRef | None) -> list[str | None]:
+        page = repository.get_message_page(
+            actor=actor,
+            installed_app=installed_app,
+            app_id=installation.app_id,
+            app_owner_tenant_id=installation.app_owner_tenant_id,
+            conversation_id=conversation.id,
+            first_id=None,
+            limit=10,
+        )
+        return [item.record.feedback.rating if item.record.feedback else None for item in page.data]
+
+    assert read_ratings(installation) == [None, None, "dislike"]
+    for rating in (FeedbackRating.LIKE, FeedbackRating.DISLIKE, None):
+        repository.set_feedback(
+            actor=actor,
+            app_id=installation.app_id,
+            app_owner_tenant_id=installation.app_owner_tenant_id,
+            installed_app=installation,
+            message_id=message.id,
+            rating=rating,
+            content=None,
+            app_wide=False,
+        )
+        assert read_ratings(installation) == [rating.value if rating else None, None, "dislike"]
+        assert read_ratings(None) == [None, None, "like"]
+
+
 def test_page_keeps_cursor_order_and_detaches_complete_message_data(
     sqlite_session_factory: sessionmaker[Session], installation: InstalledAppRef
 ) -> None:

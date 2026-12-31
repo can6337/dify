@@ -105,7 +105,13 @@ class MessageRepository:
                     app=app,
                     actor=actor,
                     conversation_id=conversation_id,
-                    page=snapshot_message_page(messages=messages[:limit][::-1], session=session),
+                    page=snapshot_message_page(
+                        messages=messages[:limit][::-1],
+                        session=session,
+                        installed_account_id=actor.account_id
+                        if installed_app is not None and isinstance(actor, MessageAccount)
+                        else None,
+                    ),
                 ),
             )
 

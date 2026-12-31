@@ -7,7 +7,7 @@ from typing import cast
 
 from dify_agent.protocol.tool_call_limits import agent_tool_activity_from_metadata
 from pydantic import JsonValue
-from sqlalchemy import select
+from sqlalchemy import ColumnElement, and_, or_, select
 from sqlalchemy.orm import Session
 
 from models.account import Account
@@ -28,22 +28,37 @@ from services.entities.message_entities import (
 )
 
 
-def snapshot_message_page(*, messages: Sequence[Message], session: Session) -> tuple[MessageSource[MessageRecord], ...]:
+def snapshot_message_page(
+    *, messages: Sequence[Message], session: Session, installed_account_id: str | None
+) -> tuple[MessageSource[MessageRecord], ...]:
     """Detach an actor's page in its original order with one read per related table.
 
     The caller has already selected the page. Do not load related rows for the
     pagination lookahead or join the three independent one-to-many collections.
+    Explore prefers the visiting account's own rating over the user projection.
     """
     if not messages:
         return ()
     ids = [message.id for message in messages]
+    # Explore submits as a Console account. Other reviewers' admin ratings
+    # belong to the Console view, even on a message the member can read.
+    source_filter: ColumnElement[bool] = MessageFeedback.from_source == FeedbackFromSource.USER
+    if installed_account_id is not None:
+        source_filter = or_(
+            source_filter,
+            and_(
+                MessageFeedback.from_source == FeedbackFromSource.ADMIN,
+                MessageFeedback.from_account_id == installed_account_id,
+            ),
+        )
     ratings: dict[str, MessageRating] = {}
-    for message_id, rating in session.execute(
-        select(MessageFeedback.message_id, MessageFeedback.rating).where(
-            MessageFeedback.message_id.in_(ids), MessageFeedback.from_source == FeedbackFromSource.USER
+    for message_id, rating, source in session.execute(
+        select(MessageFeedback.message_id, MessageFeedback.rating, MessageFeedback.from_source).where(
+            MessageFeedback.message_id.in_(ids), source_filter
         )
     ):
-        ratings.setdefault(message_id, MessageRating(rating=rating.value))
+        if source == FeedbackFromSource.ADMIN or message_id not in ratings:
+            ratings[message_id] = MessageRating(rating=rating.value)
 
     thoughts: dict[str, list[MessageAgentThought]] = defaultdict(list)
     for thought in session.scalars(
