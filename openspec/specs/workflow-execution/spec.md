@@ -120,7 +120,7 @@ Executed `Answer` nodes SHALL be non-terminal and directly concatenate rendered 
 
 ### Requirement: Deduplicate classic knowledge citations by segment
 
-When citations are enabled, a Chatflow reply in one uninterrupted execution SHALL retain the first citation for each distinct combination of dataset, document and segment IDs, in order of first appearance within and across `LLM` contexts. When only dataset and document IDs are available, the reply SHALL retain all passages from the first context citing that document.
+When citations are enabled, a Chatflow reply SHALL retain the first citation for each distinct combination of dataset, document and segment IDs, in order of first appearance within and across `LLM` contexts, including across Human Input pauses. When only dataset and document IDs are available, the reply SHALL retain all passages from the first context citing that document.
 
 #### Scenario: Chatflow cites distinct segments across LLM contexts
 
@@ -209,6 +209,26 @@ Stopping a `paused` run SHALL mark only nodes still in `running`, `paused`, or `
 ### Requirement: Suspend, replay, and resume runs across Human Input pauses
 
 Reaching one or more Human Input nodes (including parallel branches, while rejecting unsupported nested Workflow-Tool contexts) SHALL checkpoint the frozen graph, variable pool, elapsed time, container state, and stream progress, mark the run `paused`, and close the initial stream. Reconnecting subscribers MAY replay state and bridge pauses. Form submission or timeout SHALL re-verify end-user connections, claim resumption once, avoid duplicating streamed `Answer` text, and re-pause or finish.
+
+#### Scenario: A Chatflow saves its partial reply before showing the form
+
+- **GIVEN** a Chatflow emits an answer prefix before pausing for Human Input
+- **WHEN** the client receives the first form or a blocking pause response
+- **THEN** the saved message already contains the prefix and is paused
+- **AND** a stop at that point remains effective when the original stream finishes
+
+#### Scenario: Resumed Chatflows retain citations and per-node reasoning
+
+- **GIVEN** a Chatflow with citations enabled collects segments `A, B` of one document and separate reasoning from an `LLM` before emitting any answer text
+- **WHEN** the caller stops reading at the first Human Input form and a second `LLM` cites `B, C` of the same document after resumption
+- **THEN** the final reply and reloaded message cite `A, B, C` once each at positions `1, 2, 3`, retaining the original citation for `B`
+- **AND** both retain the reasoning from each node separately
+
+#### Scenario: A Chatflow resumes with incomplete saved metadata
+
+- **GIVEN** a paused Chatflow has unreadable metadata or a mix of valid and malformed citations and reasoning
+- **WHEN** the turn resumes
+- **THEN** the saved answer and valid entries survive, and disabled citations stay hidden
 
 #### Scenario: Parallel Human Input branches pause together, replay waiting state on reconnect, and resume incrementally
 

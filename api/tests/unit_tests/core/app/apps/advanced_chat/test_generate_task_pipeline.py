@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Generator
 from contextlib import contextmanager, nullcontext
 from datetime import datetime
@@ -10,7 +11,6 @@ from unittest import mock
 import pytest
 from dify_trace_sdk.emitter import TraceScope
 from dify_trace_sdk.events import MessageCompleted, TraceCorrelation, TraceEvent
-from pytest_mock import MockerFixture
 from sqlalchemy import event as sqlalchemy_event
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
@@ -23,10 +23,12 @@ from core.app.apps.advanced_chat.generate_task_pipeline import (
     MessageSnapshot,
     WorkflowSnapshot,
 )
+from core.app.apps.base_app_generator import BaseAppGenerator
 from core.app.apps.base_app_queue_manager import PublishFrom
 from core.app.apps.message_based_app_queue_manager import MessageBasedAppQueueManager
 from core.app.entities.app_invoke_entities import AdvancedChatAppGenerateEntity, InvokeFrom
 from core.app.entities.queue_entities import (
+    AppQueueEvent,
     MessageQueueMessage,
     QueueAdvancedChatMessageEndEvent,
     QueueAnnotationReplyEvent,
@@ -42,6 +44,7 @@ from core.app.entities.queue_entities import (
     QueueMessageReplaceEvent,
     QueueNodeExceptionEvent,
     QueueNodeFailedEvent,
+    QueueNodeSucceededEvent,
     QueuePingEvent,
     QueueReasoningChunkEvent,
     QueueRetrieverResourcesEvent,
@@ -68,7 +71,6 @@ from core.app.entities.task_entities import (
     ReasoningChunkStreamResponse,
     StreamEvent,
     WorkflowFinishStreamResponse,
-    WorkflowTaskState,
 )
 from core.base.tts import AppGeneratorTTSPublisher
 from core.base.tts.app_generator_tts_publisher import AudioTrunk
@@ -79,22 +81,24 @@ from core.workflow.nodes.human_input.entities import UserActionConfig
 from core.workflow.nodes.human_input.pause_reason import DifyHITLEventType, HumanInputRequired
 from core.workflow.system_variables import build_system_variables
 from extensions.ext_code_based_extension import code_based_extension
-from graphon.enums import BuiltinNodeTypes, WorkflowExecutionStatus, WorkflowType
+from graphon.entities import WorkflowStartReason
+from graphon.enums import BuiltinNodeTypes, WorkflowExecutionStatus
 from graphon.file import FileTransferMethod, FileType
 from graphon.model_runtime.entities.llm_entities import LLMUsage
 from graphon.runtime import RuntimeState, VariablePool
 from libs.datetime_utils import naive_utc_now
-from models.enums import CreatorUserRole, MessageStatus, WorkflowRunTriggeredFrom
+from models.enums import CreatorUserRole, EndUserType, MessageStatus, WorkflowRunTriggeredFrom
 from models.execution_extra_content import HumanInputContent
+from models.human_input import HumanInputForm
 from models.model import AppMode, EndUser, Message, MessageFile
-from models.workflow import WorkflowRun
+from models.workflow import WorkflowPause, WorkflowRun
 from models.workflow import WorkflowType as ModelWorkflowType
 from repositories.file.upload_file_repository import UploadFileRepository
 from repositories.sqlalchemy_api_workflow_run_repository import DifyAPISQLAlchemyWorkflowRunRepository
 from services.errors.file import UploadFileReferenceNotFoundError
 from services.knowledge.entities.citation import RetrievalSourceMetadata
 from services.moderation_invocation_errors import ModerationUnavailableInvocationError
-from tests.helpers.unit.model_factories import make_upload_file
+from tests.helpers.unit.model_factories import make_message, make_upload_file
 from tests.workflow_test_utils import build_test_variable_pool
 
 
@@ -214,68 +218,87 @@ def test_persist_human_input_extra_content_skips_when_existing(sqlite_session: S
     assert [content.id for content in contents] == [existing.id]
 
 
-@pytest.mark.parametrize("stop_after_pause", [False, True])
-def test_handle_workflow_paused_event_does_not_overwrite_a_concurrent_stop(
-    sqlite_session: Session,
-    sqlite_session_factory: sessionmaker[Session],
-    stop_after_pause: bool,
-    mocker: MockerFixture,
-) -> None:
+def _prepare_human_input_pause(session: Session) -> QueueWorkflowPausedEvent:
+    """Persist the run and form that the worker commits before publishing the pause."""
+    message = _persist_message(session)
+    message.status = MessageStatus.NORMAL
     run = WorkflowRun(
-        id="run-1",
-        tenant_id="tenant-1",
-        app_id="app-1",
-        workflow_id="workflow-1",
-        task_id="task-1",
-        type=ModelWorkflowType(WorkflowType.CHAT),
+        id="run-id",
+        tenant_id="tenant",
+        app_id="app",
+        workflow_id="workflow-id",
+        task_id="task",
+        type=ModelWorkflowType.CHAT,
         triggered_from=WorkflowRunTriggeredFrom.APP_RUN,
         version="1",
         status=WorkflowExecutionStatus.PAUSED,
         created_by_role=CreatorUserRole.END_USER,
-        created_by="user-1",
+        created_by="user",
     )
-    sqlite_session.add(run)
-    sqlite_session.commit()
-    pipeline = _build_message_pipeline(_build_generate_entity(), MessageStatus.NORMAL, "")
-    pipeline._workflow_run_id = "run-1"
-    pipeline._workflow_response_converter = mock.Mock()
-    pipeline._workflow_response_converter.workflow_pause_to_stream_response.return_value = ["pause"]
-    pipeline._ensure_graph_runtime_initialized = mock.Mock(
-        return_value=SimpleNamespace(
-            total_tokens=0,
-            node_run_steps=0,
-        ),
-    )
-    pipeline._save_message = lambda **kwargs: None
-    message = _message(status=MessageStatus.NORMAL)
-    pipeline._get_message = mock.Mock(return_value=message)
-    persist_content = mocker.patch.object(pipeline, "_persist_human_input_extra_content")
-    pipeline._base_task_pipeline = mock.Mock()
-    pipeline._base_task_pipeline.handle_output_moderation_when_task_finished.return_value = None
-    pipeline._base_task_pipeline.queue_manager = mock.Mock()
-    pipeline._task_state = WorkflowTaskState()
-    pipeline._message_saved_on_pause = False
-
-    reason = HumanInputRequired(
-        form_id="form-1",
-        form_content="content",
-        inputs=[],
-        actions=[],
+    form = HumanInputForm(
+        id="form-1",
+        tenant_id=run.tenant_id,
+        app_id=run.app_id,
+        workflow_run_id=run.id,
+        conversation_id=message.conversation_id,
         node_id="node-1",
-        node_title="Approval",
-        resolved_default_values={},
+        form_definition='{"display_in_ui": true}',
+        rendered_content="Approve",
+        expiration_time=datetime(2099, 1, 1),
     )
-    event = QueueWorkflowPausedEvent(reasons=[reason], outputs={}, paused_nodes=["node-1"])
+    session.add_all([run, form])
+    session.commit()
+    reason = HumanInputRequired(
+        form_id=form.id,
+        form_content=form.rendered_content,
+        actions=[UserActionConfig(id="approve", title="Approve")],
+        node_id=form.node_id,
+        node_title="Approval",
+    )
+    return QueueWorkflowPausedEvent(reasons=[reason], paused_nodes=[form.node_id])
 
-    events = pipeline._handle_workflow_paused_event(event)
-    assert next(events) == "pause"
-    if stop_after_pause:
-        repository = DifyAPISQLAlchemyWorkflowRunRepository(sqlite_session_factory)
-        repository.stop_paused_workflow_task(tenant_id="tenant-1", app_id="app-1", task_id="task-1", owner=None)
-    assert list(events) == []
 
-    persist_content.assert_called_once_with(form_id="form-1")
-    assert message.status == (MessageStatus.NORMAL if stop_after_pause else MessageStatus.PAUSED)
+def _queue_events(pipeline: AdvancedChatAppGenerateTaskPipeline, *events: AppQueueEvent) -> None:
+    """Attach the worker's runtime state and enqueue one attempt through the Chatflow queue."""
+    queue = pipeline._base_task_pipeline.queue_manager
+    queue.graph_runtime_state = RuntimeState(
+        workflow_id="workflow-id",
+        variable_pool=build_test_variable_pool(variables=build_system_variables(workflow_execution_id="run-id")),
+        start_at=0.0,
+    )
+    for event in events:
+        queue.publish(event, PublishFrom.APPLICATION_MANAGER)
+
+
+# spec: workflow-execution/a-chatflow-saves-its-partial-reply-before-showing-the-form
+def test_chatflow_saves_before_showing_the_form_and_respects_a_concurrent_stop(
+    sqlite_session: Session, sqlite_session_factory: sessionmaker[Session]
+) -> None:
+    """A client can act on the first form without draining the rest of the stream."""
+    pause = _prepare_human_input_pause(sqlite_session)
+    pipeline = _make_pipeline(stream=True)
+    _queue_events(pipeline, QueueWorkflowStartedEvent(), QueueTextChunkEvent(text="before"), pause)
+    events = pipeline.process()
+    assert isinstance(events, Generator)
+    assert next(events).stream_response.event == StreamEvent.WORKFLOW_STARTED
+    assert next(events).stream_response.event == StreamEvent.MESSAGE
+    assert isinstance(next(events).stream_response, HumanInputRequiredResponse)
+    with sqlite_session_factory() as session:
+        paused = session.get_one(Message, "message-id")
+        assert paused.answer == "before"
+        assert paused.status == MessageStatus.PAUSED
+        assert session.scalar(select(HumanInputContent.form_id)) == "form-1"
+
+    repository = DifyAPISQLAlchemyWorkflowRunRepository(sqlite_session_factory)
+    repository.stop_paused_workflow_task(
+        tenant_id="tenant", app_id="app", task_id="task", owner=(CreatorUserRole.END_USER, "user")
+    )
+    assert [response.stream_response.event for response in events] == [StreamEvent.WORKFLOW_PAUSED]
+    with sqlite_session_factory() as session:
+        message = session.get_one(Message, "message-id")
+        assert message.status == MessageStatus.NORMAL
+        assert message.answer == "before"
+        assert session.get_one(WorkflowRun, "run-id").status == WorkflowExecutionStatus.STOPPED
 
 
 def test_resume_appends_chunks_to_paused_answer(unbound_session: Session) -> None:
@@ -373,18 +396,19 @@ def _make_pipeline(
     *,
     stream: bool = False,
     moderation: SensitiveWordAvoidanceEntity | None = None,
+    show_retrieve_source: bool = False,
 ) -> AdvancedChatAppGenerateTaskPipeline:
     """Build a real pipeline for a fresh message or a persisted pause snapshot."""
     app_config = WorkflowUIBasedAppConfig(
         tenant_id="tenant",
         app_id="app",
         app_mode=AppMode.ADVANCED_CHAT,
-        additional_features=AppAdditionalFeatures(),
+        additional_features=AppAdditionalFeatures(show_retrieve_source=show_retrieve_source),
         sensitive_word_avoidance=moderation,
         variables=[],
         workflow_id="workflow-id",
     )
-    application_generate_entity = AdvancedChatAppGenerateEntity.model_construct(
+    application_generate_entity = AdvancedChatAppGenerateEntity(
         task_id="task",
         app_config=app_config,
         inputs={},
@@ -408,7 +432,7 @@ def _make_pipeline(
         )
     conversation = ConversationSnapshot(id="conv-id", mode=AppMode.ADVANCED_CHAT)
     workflow = WorkflowSnapshot(id="workflow-id", tenant_id="tenant", features_dict={})
-    user = EndUser(tenant_id="tenant", type="session", name="tester", session_id="session")
+    user = EndUser(id="user", tenant_id="tenant", type=EndUserType.BROWSER, name="tester", session_id="session")
 
     pipeline = AdvancedChatAppGenerateTaskPipeline(
         application_generate_entity=application_generate_entity,
@@ -426,7 +450,9 @@ def _make_pipeline(
         user=user,
         stream=stream,
         dialogue_count=1,
-        draft_var_saver_factory=lambda **kwargs: None,
+        draft_var_saver_factory=BaseAppGenerator._get_draft_var_saver_factory(
+            application_generate_entity.invoke_from, user, tenant_id=app_config.tenant_id
+        ),
     )
 
     return pipeline
@@ -458,7 +484,7 @@ def _persist_message(
         currency="USD",
         invoke_from=InvokeFrom.WEB_APP,
         from_source="api",
-        from_end_user_id="end-user",
+        from_end_user_id="user",
         from_account_id=None,
         app_mode=AppMode.ADVANCED_CHAT,
         status=status,
@@ -467,6 +493,225 @@ def _persist_message(
     session.add(message)
     session.commit()
     return message
+
+
+def _llm_events(node_id: str, *segments: str) -> tuple[QueueRetrieverResourcesEvent, QueueNodeSucceededEvent]:
+    """Distinguish repeated citations by their content and record the node's terminal reasoning."""
+    return (
+        QueueRetrieverResourcesEvent(
+            retriever_resources=[
+                RetrievalSourceMetadata(
+                    dataset_id="kb", document_id="doc", segment_id=segment, content=f"{node_id} {segment}"
+                )
+                for segment in segments
+            ]
+        ),
+        QueueNodeSucceededEvent(
+            node_execution_id=f"exec-{node_id}",
+            node_id=node_id,
+            node_type=BuiltinNodeTypes.LLM,
+            start_at=naive_utc_now(),
+            outputs={"reasoning_content": f"{node_id} reasoning"},
+        ),
+    )
+
+
+# spec: workflow-execution/resumed-chatflows-retain-citations-and-per-node-reasoning
+def test_resume_after_closing_stream_at_first_form_keeps_citations_and_reasoning(
+    sqlite_session: Session, sqlite_session_factory: sessionmaker[Session]
+) -> None:
+    """The client can leave at the form, before workflow_paused or any answer text."""
+    pause = _prepare_human_input_pause(sqlite_session)
+    sqlite_session.add(WorkflowPause(workflow_id="workflow-id", workflow_run_id="run-id", state_object_key="state"))
+    sqlite_session.commit()
+    initial = _make_pipeline(show_retrieve_source=True, stream=True)
+    _queue_events(initial, QueueWorkflowStartedEvent(), *_llm_events("early", "A", "B"), pause)
+    events = initial.process()
+    assert isinstance(events, Generator)
+    assert next(events).stream_response.event == StreamEvent.WORKFLOW_STARTED
+    assert next(events).stream_response.event == StreamEvent.NODE_FINISHED
+    assert isinstance(next(events).stream_response, HumanInputRequiredResponse)
+    events.close()
+
+    with sqlite_session_factory() as session:
+        paused = session.get_one(Message, "message-id")
+        assert paused.status == MessageStatus.PAUSED
+        assert paused.answer == ""
+        assert [r["segment_id"] for r in paused.retriever_resources] == ["A", "B"]
+        assert paused.message_metadata_dict["reasoning"] == {"early": "early reasoning"}
+        snapshot = MessageSnapshot.from_message(paused)
+
+    repository = DifyAPISQLAlchemyWorkflowRunRepository(sqlite_session_factory)
+    checkpoint = repository.get_workflow_pause("run-id")
+    assert checkpoint is not None
+    repository.resume_workflow_pause("run-id", checkpoint)
+    resumed = _make_pipeline(snapshot, show_retrieve_source=True, stream=True)
+    _queue_events(
+        resumed,
+        QueueWorkflowStartedEvent(reason=WorkflowStartReason.RESUMPTION),
+        QueueHumanInputFormFilledEvent(
+            form_id="form-1",
+            node_id="node-1",
+            node_type=BuiltinNodeTypes.HUMAN_INPUT,
+            node_title="Approval",
+            rendered_content="Approve",
+            action_id="approve",
+            action_text="Approve",
+        ),
+        *_llm_events("late", "B", "C"),
+        QueueTextChunkEvent(text="result"),
+        QueueWorkflowSucceededEvent(),
+    )
+    responses = resumed.process()
+    assert isinstance(responses, Generator)
+    (end,) = [item.stream_response for item in responses if isinstance(item.stream_response, MessageEndStreamResponse)]
+    with sqlite_session_factory() as session:
+        saved = session.get_one(Message, "message-id")
+        assert session.scalars(select(HumanInputContent.form_id)).all() == ["form-1"]
+        assert saved.status == MessageStatus.NORMAL
+        assert saved.answer == "result"
+        assert end.metadata["retriever_resources"] == saved.retriever_resources
+        assert [(r["position"], r["segment_id"], r["content"]) for r in saved.retriever_resources] == [
+            (1, "A", "early A"),
+            (2, "B", "early B"),
+            (3, "C", "late C"),
+        ]
+        assert (
+            end.metadata["reasoning"]
+            == saved.message_metadata_dict["reasoning"]
+            == {
+                "early": "early reasoning",
+                "late": "late reasoning",
+            }
+        )
+
+
+# spec: workflow-execution/a-chatflow-saves-its-partial-reply-before-showing-the-form
+def test_blocking_pause_returns_the_saved_reply_and_metadata(sqlite_session: Session) -> None:
+    """Blocking consumers return at workflow_paused without advancing the generator again."""
+    pause = _prepare_human_input_pause(sqlite_session)
+    pipeline = _make_pipeline(show_retrieve_source=True)
+    _queue_events(
+        pipeline, QueueWorkflowStartedEvent(), *_llm_events("early", "A"), QueueTextChunkEvent(text="first"), pause
+    )
+    response = pipeline.process()
+    assert isinstance(response, AdvancedChatPausedBlockingResponse)
+    sqlite_session.expire_all()
+    saved = sqlite_session.get_one(Message, "message-id")
+    assert saved.status == MessageStatus.PAUSED
+    assert saved.answer == response.data.answer == "first"
+    assert response.data.metadata["retriever_resources"] == saved.retriever_resources
+    assert [r["segment_id"] for r in saved.retriever_resources] == ["A"]
+    assert (
+        response.data.metadata["reasoning"] == saved.message_metadata_dict["reasoning"] == {"early": "early reasoning"}
+    )
+
+
+# spec: workflow-execution/a-chatflow-resumes-with-incomplete-saved-metadata
+def test_resume_preserves_segmentless_passages_and_ignores_bad_entries(sqlite_session: Session) -> None:
+    """Keep the first context's passages for sources without segment IDs, ignoring malformed entries."""
+    message = _persist_message(sqlite_session)
+    message.answer = "before "
+    first = RetrievalSourceMetadata(dataset_id="kb", document_id="a", content="original", position=1)
+    second = first.model_copy(update={"content": "original second", "position": 2})
+    message.message_metadata = json.dumps(
+        {
+            "retriever_resources": [
+                first.model_dump(),
+                {"score": "invalid"},
+                {"unknown": "field"},
+                {"position": 17},
+                {"score": 0.95},
+                {"content": None},
+                {"content": "  "},
+                RetrievalSourceMetadata().model_dump(),
+                second.model_dump(),
+            ],
+            "reasoning": {"early": "first", "broken": None},
+            "usage": {"total_tokens": 999},
+        }
+    )
+    sqlite_session.commit()
+    pipeline = _make_pipeline(MessageSnapshot.from_message(message), show_retrieve_source=True)
+    event = QueueRetrieverResourcesEvent(
+        retriever_resources=[
+            RetrievalSourceMetadata(dataset_id="kb", document_id="a", content="another chunk"),
+            RetrievalSourceMetadata(dataset_id="kb", document_id="b", content="second"),
+        ]
+    )
+    list(pipeline._handle_retriever_resources_event(event))
+    list(pipeline._handle_text_chunk_event(QueueTextChunkEvent(text="result")))
+    state = RuntimeState(workflow_id="workflow-id", variable_pool=VariablePool(), start_at=0.0)
+    (end,) = pipeline._handle_advanced_chat_message_end_event(
+        QueueAdvancedChatMessageEndEvent(), graph_runtime_state=state
+    )
+
+    assert isinstance(end, MessageEndStreamResponse)
+    sqlite_session.refresh(message)
+    assert message.answer == "before result"
+    assert end.metadata["retriever_resources"] == message.retriever_resources
+    assert [(r["position"], r["content"]) for r in message.retriever_resources] == [
+        (1, "original"),
+        (2, "original second"),
+        (3, "second"),
+    ]
+    assert end.metadata["reasoning"] == message.message_metadata_dict["reasoning"] == {"early": "first"}
+    assert message.message_metadata_dict["usage"]["total_tokens"] == 0
+
+
+# spec: workflow-execution/a-chatflow-resumes-with-incomplete-saved-metadata
+def test_resumed_citations_keep_legacy_passages_and_attachments_without_segment_ids() -> None:
+    file = {"id": "file-id", "name": "chart", "extension": "png", "mime_type": None, "source_url": "", "size": 1}
+    sources = [{"content": "quote"}, {"position": 2}, {"files": [file]}, {"document_id": "doc"}]
+    message = make_message(
+        message_id="message-id",
+        query="hello",
+        created_at=naive_utc_now(),
+        status=MessageStatus.PAUSED,
+        answer="",
+    )
+    message.message_metadata = json.dumps({"retriever_resources": sources})
+    pipeline = _make_pipeline(MessageSnapshot.from_message(message), show_retrieve_source=True)
+
+    saved = pipeline._task_state.metadata.retriever_resources
+    assert [item.position for item in saved] == [1, 2, 3]
+    assert saved[0].content == "quote"
+    assert saved[1].files == [file]
+    assert saved[2].document_id == "doc"
+
+
+_RESUME_CASES: list[tuple[MessageStatus, str, dict[str, str]]] = [
+    (
+        MessageStatus.PAUSED,
+        '{"reasoning":{"llm":"earlier"},"retriever_resources":[{"content":"hidden"}]}',
+        {"llm": "earlier"},
+    ),
+    (MessageStatus.NORMAL, '{"reasoning":{"llm":"earlier"}}', {}),
+    (MessageStatus.PAUSED, "invalid JSON", {}),
+    (MessageStatus.PAUSED, "[]", {}),
+    (MessageStatus.PAUSED, '{"retriever_resources":false,"reasoning":{"llm":"valid"}}', {"llm": "valid"}),
+]
+
+
+# spec: workflow-execution/a-chatflow-resumes-with-incomplete-saved-metadata
+@pytest.mark.parametrize(("status", "metadata", "expected"), _RESUME_CASES)
+def test_saved_metadata_respects_message_status_and_disabled_sources(
+    status: MessageStatus, metadata: str, expected: dict[str, str]
+) -> None:
+    """Disabled sources stay hidden even when the paused message has citations."""
+    message = make_message(
+        message_id="message-id",
+        query="hello",
+        created_at=naive_utc_now(),
+        status=status,
+        answer="before",
+    )
+    message.message_metadata = metadata
+    pipeline = _make_pipeline(MessageSnapshot.from_message(message))
+    assert pipeline._task_state.answer == ("before" if status == MessageStatus.PAUSED else "")
+    end = pipeline._message_end_to_stream_response()
+    assert end.metadata["retriever_resources"] == []
+    assert end.metadata["reasoning"] == expected
 
 
 @pytest.mark.parametrize(
@@ -553,8 +798,11 @@ def test_pause_flushes_moderation_tail_before_delivery_and_restores_the_saved_an
     if prefix:
         list(pipeline._handle_text_chunk_event(QueueTextChunkEvent(text=prefix)))
     assert list(pipeline._handle_text_chunk_event(QueueTextChunkEvent(text=tail))) == []
-    responses = list(pipeline._handle_workflow_paused_event(QueueWorkflowPausedEvent(reasons=[], outputs={})))
-    assert [response.event for response in responses] == [delivery_event, StreamEvent.WORKFLOW_PAUSED]
+    responses = pipeline._handle_workflow_paused_event(QueueWorkflowPausedEvent(reasons=[], outputs={}))
+    assert next(responses).event == delivery_event
+    paused = pipeline._to_blocking_response(responses)
+    assert isinstance(paused, AdvancedChatPausedBlockingResponse)
+    assert paused.data.answer == expected
     assert pipeline._base_task_pipeline.output_moderation_handler is None
     assert checked == ([prefix] if prefix else []) + [tail]
     sqlite_session.expire_all()
@@ -564,6 +812,7 @@ def test_pause_flushes_moderation_tail_before_delivery_and_restores_the_saved_an
     assert saved.answer == expected
     resumed = _make_pipeline(message=MessageSnapshot.from_message(saved))
     assert resumed._task_state.answer == expected
+    assert list(responses) == []
 
 
 class _RecordingTTSPublisher(AppGeneratorTTSPublisher):
