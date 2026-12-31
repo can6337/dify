@@ -96,7 +96,13 @@ from graphon.engine_events import (
 )
 from graphon.entities import WorkflowStartReason
 from graphon.entities.pause_reason import HitlRequired
-from graphon.enums import BuiltinNodeTypes, WorkflowNodeExecutionMetadataKey, WorkflowType
+from graphon.enums import (
+    BuiltinNodeTypes,
+    ErrorStrategy,
+    WorkflowNodeExecutionMetadataKey,
+    WorkflowNodeExecutionStatus,
+    WorkflowType,
+)
 from graphon.file.helpers import verify_file_signature
 from graphon.graph import Graph
 from graphon.graph.validation import GraphValidationError
@@ -1066,6 +1072,63 @@ class TestWorkflowAppRunnerCoreCases:
             assert not any(isinstance(event, QueueTextChunkEvent) for event in published)
             assert len(published) == 1
             assert isinstance(published[0], QueueNodeSucceededEvent)
+
+        @pytest.mark.parametrize(
+            ("strategy", "event_error", "result_error", "expected_error"),
+            [
+                (ErrorStrategy.FAIL_BRANCH, "Missing model", "", "Missing model"),
+                (ErrorStrategy.DEFAULT_VALUE, "Missing model", "", "Missing model"),
+                (ErrorStrategy.FAIL_BRANCH, "Missing model", "Other error", "Missing model"),
+                (ErrorStrategy.FAIL_BRANCH, "", "Result error", "Result error"),
+                (ErrorStrategy.FAIL_BRANCH, "", "", "Unknown error"),
+            ],
+        )
+        # spec: workflow-execution/handled-node-failures-preserve-the-original-error-in-detailed-streams
+        def test_handled_node_failure_preserves_error(
+            self, strategy: ErrorStrategy, event_error: str, result_error: str, expected_error: str
+        ) -> None:
+            """Publish a handled failure with its outputs and keep the error private in reduced streams."""
+            queue = WorkflowAppQueueManager(
+                task_id="task", user_id="account", invoke_from=InvokeFrom.DEBUGGER, app_mode=AppMode.WORKFLOW
+            )
+            runner = _workflow_app_runner(queue_manager=queue, app_id="app")
+            outputs = {"error_message": event_error, "error_type": "ValueError"}
+            if strategy == ErrorStrategy.DEFAULT_VALUE:
+                outputs["text"] = "fallback"
+            metadata = {WorkflowNodeExecutionMetadataKey.ERROR_STRATEGY: strategy}
+            event = NodeRunExceptionEvent(
+                id="execution",
+                node_id="llm",
+                node_type=BuiltinNodeTypes.LLM,
+                start_at=datetime.now(UTC),
+                finished_at=datetime.now(UTC),
+                error=event_error,
+                node_run_result=NodeRunResult(
+                    status=WorkflowNodeExecutionStatus.EXCEPTION, error=result_error, outputs=outputs, metadata=metadata
+                ),
+            )
+
+            runner.handle_event(_workflow_entry(runner), event)
+            queue.stop_listen(execution_state=AppExecutionState.TERMINAL)
+            (message,) = queue.listen()
+            assert isinstance(message.event, QueueNodeExceptionEvent)
+            assert message.event.error == expected_error
+            assert message.event.execution_metadata == metadata
+
+            converter = _build_converter()
+            converter.workflow_start_to_stream_response(
+                task_id="task", workflow_run_id="run-1", workflow_id="workflow", reason=WorkflowStartReason.INITIAL
+            )
+            response = converter.workflow_node_finish_to_stream_response(event=message.event, task_id="task")
+            assert response is not None
+            assert response.data.status == WorkflowNodeExecutionStatus.EXCEPTION
+            assert response.data.error == expected_error
+            assert response.data.outputs == outputs
+            public = response.to_ignore_detail_dict()["data"]
+            assert isinstance(public, dict)
+            assert public["status"] == "exception"
+            assert public["error"] is None
+            assert public["outputs"] is None
 
         @pytest.mark.parametrize(
             ("event_factory", "queue_event_cls"),

@@ -75,6 +75,13 @@ Workflow streams SHALL hide internal node I/O on Web App, Explore, and OpenAPI a
 - **AND** Web App, Explore, and OpenAPI return `null` for `inputs`, `process_data`, `outputs`, `error`, and `execution_metadata` and an empty `files` list
 - **AND** Debugger and Service API retain the supplied event data
 
+#### Scenario: Handled node failures preserve the original error in detailed streams
+
+- **GIVEN** a Workflow or Chatflow node handles a failure with a failure branch or default values
+- **WHEN** the stream emits `node_finished` with status `exception`
+- **THEN** detailed streams report the original failure message alongside the strategy's outputs, using `Unknown error` only when no message is available
+- **AND** streams that hide node details retain the status and return `null` for the error and outputs
+
 ### Requirement: Execute multi-turn Chatflows with branch-aware message history and dialogue counts
 
 Every Chatflow run SHALL require a non-empty string query and either create a new caller-owned conversation or verify that a supplied conversation belongs to the same app and caller (reporting mismatches as not found). Web App, Explore, and Console debugger runs SHALL honor parent-message references to form branched conversation trees (while Service API and OpenAPI maintain linear history), and loaded memory plus the 1-based dialogue counter SHALL reflect only the active branch depth.

@@ -629,6 +629,7 @@ class WorkflowBasedAppRunner:
         Project ordered engine events without reinterpreting Graphon's failure strategy or terminal cause.
 
         Reply text is published from stream chunks; node completion publishes execution results.
+        Handled failures retain the event's error even when Graphon replaces the result with fallback outputs.
         The input events must have passed through Graphon's response stream filter.
         :param workflow_entry: workflow entry
         :param event: event
@@ -832,7 +833,7 @@ class WorkflowBasedAppRunner:
                         inputs=node_run_result.inputs,
                         process_data=node_run_result.process_data,
                         outputs=outputs,
-                        error=node_run_result.error or "Unknown error",
+                        error=event.error or node_run_result.error or "Unknown error",
                         execution_metadata=node_run_result.metadata,
                         in_iteration_id=iteration_id,
                         in_loop_id=loop_id,
