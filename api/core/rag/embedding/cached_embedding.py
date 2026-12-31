@@ -74,7 +74,12 @@ class CacheEmbedding(Embeddings):
 
     @override
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
-        """Embed search docs in batches of 10."""
+        """Embed document texts in input order, batching distinct cache misses up to the model limit.
+
+        Equal misses share one provider input and return independent vectors. NaN results
+        leave matching slots uncached. A mismatched vector count raises ValueError before
+        any new embeddings from this call are persisted.
+        """
         # use doc embedding cache or store if not exists
         text_embeddings: list[Any] = [None for _ in range(len(texts))]
         embedding_queue_indices = []
@@ -97,7 +102,15 @@ class CacheEmbedding(Embeddings):
 
         self._hits(EmbeddingInputType.DOCUMENT, len(texts) - len(embedding_queue_indices))
         if embedding_queue_indices:
-            embedding_queue_texts = [texts[i] for i in embedding_queue_indices]
+            first_index_by_text: dict[str, int] = {}
+            duplicates: list[tuple[int, int]] = []
+            for index in embedding_queue_indices:
+                first_index = first_index_by_text.setdefault(texts[index], index)
+                if index != first_index:
+                    duplicates.append((index, first_index))
+
+            embedding_queue_texts = list(first_index_by_text)
+            embedding_queue_indices = list(first_index_by_text.values())
             try:
                 model_type_instance = cast(TextEmbeddingModel, self._model_instance.model_type_instance)
                 model_schema = model_type_instance.get_model_schema(
@@ -115,13 +128,17 @@ class CacheEmbedding(Embeddings):
                         embedding_result = self._model_instance.invoke_text_embedding(
                             texts=batch_texts, input_type=EmbeddingInputType.DOCUMENT
                         )
+                        if len(embedding_result.embeddings) != len(batch_texts):
+                            raise ValueError(
+                                f"Expected {len(batch_texts)} embeddings, received {len(embedding_result.embeddings)}"
+                            )
 
                     # Each vector belongs to a specific text. A vector that cannot be used
                     # is dropped where it was produced, so collecting the usable vectors in a
                     # separate list and zipping that list with the indices afterwards would
                     # pair every later text with its neighbour's vector.
                     batch_indices = embedding_queue_indices[i : i + len(batch_texts)]
-                    for queue_index, vector in zip(batch_indices, embedding_result.embeddings, strict=False):
+                    for queue_index, vector in zip(batch_indices, embedding_result.embeddings, strict=True):
                         try:
                             # FIXME: type ignore for numpy here
                             normalized_embedding = (vector / np.linalg.norm(vector)).tolist()  # type: ignore
@@ -156,6 +173,10 @@ class CacheEmbedding(Embeddings):
             except Exception as ex:
                 security_audit.failure(logger, "Failed to embed documents", ex)
                 raise
+
+            for index, first_index in duplicates:
+                if (vector := text_embeddings[first_index]) is not None:
+                    text_embeddings[index] = vector.copy()
 
         return text_embeddings
 

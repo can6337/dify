@@ -81,6 +81,13 @@ An estimate SHALL preview the proposed import without adding documents. An accep
 - **THEN** the status view distinguishes the completed document from the failed one and includes failure details
 - **AND** only enabled, successfully indexed content is eligible for retrieval
 
+#### Scenario: Repeated passages share an embedding
+
+- **GIVEN** an indexing batch includes repeated passages without a cached embedding
+- **WHEN** the knowledge base requests document embeddings
+- **THEN** the model receives each distinct uncached text once and every passage retains its position and vector
+- **AND** if the model returns the wrong number of vectors, indexing fails without caching new embeddings from that request
+
 #### Scenario: Pause and resume
 
 - **GIVEN** a document is indexing

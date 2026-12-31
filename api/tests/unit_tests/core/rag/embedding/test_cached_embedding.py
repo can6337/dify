@@ -347,22 +347,78 @@ class TestEmbedDocuments:
             _text_key(text): vectors[index] for index, text in enumerate(texts) if index != 5
         }
 
-    def test_duplicate_text_is_cached_once(self, sqlite_session: Session, model_instance: Mock) -> None:
-        calls: list[list[str]] = []
+    # spec: classic-knowledge-bases/repeated-passages-share-an-embedding
+    def test_duplicate_misses_are_embedded_once_and_return_independent_vectors(
+        self, sqlite_session: Session, model_instance: Mock, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        _save_row(sqlite_session, _text_key("cached"), [1.0, 0.0])
+        vectors = {"same": [3.0, 4.0], "same ": [4.0, 3.0]}
 
-        def invoke_text_embedding(*, texts: list[str], input_type: EmbeddingInputType) -> EmbeddingResult:
+        def embed_batch(*, texts: list[str], input_type: EmbeddingInputType) -> EmbeddingResult:
             assert input_type == EmbeddingInputType.DOCUMENT
-            assert set(texts) == {"same"}
-            assert not calls, "the text must be embedded in one provider call"
-            calls.append(texts)
-            return _result(*([3.0, 4.0] for _ in texts))
+            return _result(*(vectors[text] for text in texts))
 
-        model_instance.invoke_text_embedding.side_effect = invoke_text_embedding
+        model_instance.invoke_text_embedding.side_effect = embed_batch
+        texts = ["same"] * 5 + ["cached", "same ", "cached"] + ["same"] * 6
 
-        result = CacheEmbedding(model_instance).embed_documents(["same", "same"])
+        with caplog.at_level(logging.INFO, logger="core.logging.security_audit"):
+            result = CacheEmbedding(model_instance).embed_documents(texts)
 
-        assert result == [[0.6, 0.8], [0.6, 0.8]]
-        assert _saved_rows(sqlite_session) == {_text_key("same"): [0.6, 0.8]}
+        model_instance.invoke_text_embedding.assert_called_once_with(
+            texts=["same", "same "], input_type=EmbeddingInputType.DOCUMENT
+        )
+        assert result == [[0.6, 0.8]] * 5 + [[1.0, 0.0], [0.8, 0.6], [1.0, 0.0]] + [[0.6, 0.8]] * 6
+        assert len({id(vector) for vector in result}) == len(texts)
+        assert _saved_rows(sqlite_session) == {
+            _text_key("cached"): [1.0, 0.0],
+            _text_key("same"): [0.6, 0.8],
+            _text_key("same "): [0.8, 0.6],
+        }
+        assert [
+            (record.message, vars(record)["attributes"]["input_count"])
+            for record in caplog.records
+            if record.message in {"embedding.cache_hit", "embedding.cache_miss"}
+        ] == [("embedding.cache_hit", 2), ("embedding.cache_miss", 2)]
+
+    def test_duplicate_misses_keep_failed_slots_across_provider_batches(
+        self, sqlite_session: Session, model_instance: Mock
+    ) -> None:
+        schema = model_instance.model_type_instance.get_model_schema.return_value
+        schema.model_properties[ModelPropertyKey.MAX_CHUNKS] = 2
+        model_instance.invoke_text_embedding.side_effect = [
+            _result([3.0, 4.0], [math.nan, 1.0]),
+            _result([math.nan, 1.0], [math.nan, 1.0]),
+            _result([4.0, 3.0]),
+        ]
+        texts = ["first", "invalid", "first", "bad", "invalid", "other", "last", "bad", "last"]
+
+        result = CacheEmbedding(model_instance).embed_documents(texts)
+
+        assert [call.kwargs["texts"] for call in model_instance.invoke_text_embedding.call_args_list] == [
+            ["first", "invalid"],
+            ["bad", "other"],
+            ["last"],
+        ]
+        assert result == [[0.6, 0.8], None, [0.6, 0.8], None, None, None, [0.8, 0.6], None, [0.8, 0.6]]
+        assert _saved_rows(sqlite_session) == {_text_key("first"): [0.6, 0.8], _text_key("last"): [0.8, 0.6]}
+
+    # spec: classic-knowledge-bases/repeated-passages-share-an-embedding
+    def test_duplicate_misses_reject_misaligned_batch_before_caching(
+        self, sqlite_session: Session, model_instance: Mock
+    ) -> None:
+        _save_row(sqlite_session, _text_key("cached"), [0.0, 1.0])
+        schema = model_instance.model_type_instance.get_model_schema.return_value
+        schema.model_properties[ModelPropertyKey.MAX_CHUNKS] = 2
+        for count in (0, 1, 3):
+            model_instance.invoke_text_embedding.side_effect = [
+                _result([3.0, 4.0], [4.0, 3.0]),
+                _result(*([[1.0, 0.0]] * count)),
+            ]
+
+            with pytest.raises(ValueError, match=f"Expected 2 embeddings, received {count}"):
+                CacheEmbedding(model_instance).embed_documents(["first", "cached", "next", "a", "a", "b"])
+
+            assert _saved_rows(sqlite_session) == {_text_key("cached"): [0.0, 1.0]}
 
     @pytest.mark.parametrize(
         ("other_provider", "other_model"),
