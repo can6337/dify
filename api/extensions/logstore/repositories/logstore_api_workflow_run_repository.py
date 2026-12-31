@@ -42,6 +42,7 @@ from repositories.types import (
     DailyTerminalsStats,
     DailyTokenCostStats,
 )
+from services.workflow.persistence import ChatflowReplySnapshot
 
 logger = logging.getLogger(__name__)
 
@@ -183,9 +184,18 @@ class LogstoreAPIWorkflowRunRepository(APIWorkflowRunRepository):
         state_owner_user_id: str,
         state: str,
         pause_reasons: Sequence[GraphonPauseReason | DifyPauseReason],
+        *,
+        chatflow_reply: ChatflowReplySnapshot | None = None,
+        before_publish: Callable[[], None] | None = None,
     ) -> WorkflowPauseEntity:
+        """Pass the prepared reply to the SQL owner so one commit publishes the complete pause."""
         return self._control_repository.create_workflow_pause(
-            workflow_run_id, state_owner_user_id, state, pause_reasons
+            workflow_run_id,
+            state_owner_user_id,
+            state,
+            pause_reasons,
+            chatflow_reply=chatflow_reply,
+            before_publish=before_publish,
         )
 
     @override

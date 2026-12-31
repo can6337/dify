@@ -217,6 +217,14 @@ Reaching one or more Human Input nodes (including parallel branches, while rejec
 - **THEN** the saved message already contains the prefix and is paused
 - **AND** a stop at that point remains effective when the original stream finishes
 
+#### Scenario: A second recipient resumes a Chatflow before the original stream is read
+
+- **GIVEN** a Chatflow produces an answer prefix, citations, reasoning and an attachment before reaching Human Input
+- **WHEN** another recipient responds as soon as the form can be accepted
+- **THEN** the saved message already includes the checked prefix, citations, reasoning and attachment
+- **AND** the resumed reply preserves the prefix and original citations exactly once
+- **AND** reading or closing the original stream later leaves the resumed reply intact
+
 #### Scenario: Resumed Chatflows retain citations and per-node reasoning
 
 - **GIVEN** a Chatflow with citations enabled collects segments `A, B` of one document and separate reasoning from an `LLM` before emitting any answer text

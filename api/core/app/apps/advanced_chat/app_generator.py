@@ -5,6 +5,7 @@ import logging
 import threading
 import uuid
 from collections.abc import Callable, Generator, Mapping
+from contextlib import ExitStack
 from typing import TYPE_CHECKING, Any, Literal, overload
 
 from flask import Flask, current_app
@@ -13,6 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 import contexts
+from adapters.chatflow_reply import ChatflowReply
 from configs import dify_config
 from constants import UUID_NIL
 from context.connection_execution import ConnectionExecutionContext
@@ -563,6 +565,7 @@ class AdvancedChatAppGenerator(MessageBasedAppGenerator):
 
         On resume, HITL submissions must already be committed. Restore their
         EndUser file grants before capturing worker and response contexts.
+        Initialize a shared scalar reply before launching a resumable worker.
 
         :param workflow: Workflow
         :param user: account or end user
@@ -632,6 +635,25 @@ class AdvancedChatAppGenerator(MessageBasedAppGenerator):
                 message_id=message.id,
             )
 
+            # Capture the scalar fields needed by the response pipeline before
+            # releasing the request-scoped SQLAlchemy session.
+            workflow_snapshot = WorkflowSnapshot.from_workflow(workflow)
+            conversation_snapshot = ConversationSnapshot.from_conversation(conversation)
+            message_snapshot = MessageSnapshot.from_message(message)
+            # A resumable worker must be able to checkpoint checked output even
+            # when the returned stream has no reader.
+            reply = (
+                ChatflowReply(
+                    entity=application_generate_entity,
+                    queue_manager=queue_manager,
+                    stream=stream,
+                    conversation_id=conversation.id,
+                    message=message_snapshot,
+                )
+                if pause_state_config is not None
+                else None
+            )
+
             # new thread with request context and contextvars
             context = contextvars.copy_context()
 
@@ -641,6 +663,7 @@ class AdvancedChatAppGenerator(MessageBasedAppGenerator):
                     "flask_app": current_app._get_current_object(),  # type: ignore
                     "application_generate_entity": application_generate_entity,
                     "queue_manager": queue_manager,
+                    "reply": reply,
                     "conversation_id": conversation.id,
                     "message_id": message.id,
                     "context": context,
@@ -662,11 +685,6 @@ class AdvancedChatAppGenerator(MessageBasedAppGenerator):
             ):
                 worker_thread.start()
 
-            # Capture the scalar fields needed by the response pipeline before
-            # releasing the request-scoped SQLAlchemy session.
-            workflow_snapshot = WorkflowSnapshot.from_workflow(workflow)
-            conversation_snapshot = ConversationSnapshot.from_conversation(conversation)
-            message_snapshot = MessageSnapshot.from_message(message)
             session.close()
 
             try:
@@ -674,6 +692,7 @@ class AdvancedChatAppGenerator(MessageBasedAppGenerator):
                     application_generate_entity=application_generate_entity,
                     workflow=workflow_snapshot,
                     queue_manager=queue_manager,
+                    reply=reply,
                     conversation=conversation_snapshot,
                     message=message_snapshot,
                     user=user,
@@ -712,9 +731,10 @@ class AdvancedChatAppGenerator(MessageBasedAppGenerator):
         graph_runtime_state: RuntimeState | None = None,
         response_stream_filter: ResponseStreamFilter | None = None,
         pause_state_config: PauseStateLayerConfig | None = None,
+        reply: ChatflowReply | None = None,
     ):
         """
-        Generate worker in a new thread.
+        Run the graph with the attempt's optional reply accumulator and publish failures.
         :param flask_app: Flask app
         :param application_generate_entity: application generate entity
         :param queue_manager: queue manager
@@ -776,6 +796,7 @@ class AdvancedChatAppGenerator(MessageBasedAppGenerator):
                     execution_driver=self._execution_driver,
                     knowledge_retrieval=self._knowledge_retrieval,
                     queue_manager=queue_manager,
+                    reply=reply,
                     conversation=conversation,
                     message=message,
                     dialogue_count=self._dialogue_count,
@@ -793,7 +814,12 @@ class AdvancedChatAppGenerator(MessageBasedAppGenerator):
                 return
 
             try:
-                with active_workflow_task(application_generate_entity.task_id):
+                # A committed pause may resume in this process before V1
+                # notifications finish. Close just this registration once.
+                with ExitStack() as registration:
+                    registration.enter_context(active_workflow_task(application_generate_entity.task_id))
+                    if reply is not None:
+                        runner.release_task = registration.close
                     self._execution_driver(
                         runner, pause_state_config, workflow_execution_repository, workflow_node_execution_repository
                     )
@@ -826,10 +852,11 @@ class AdvancedChatAppGenerator(MessageBasedAppGenerator):
         message: MessageSnapshot,
         user: Account | EndUser,
         draft_var_saver_factory: DraftVariableSaverFactory,
+        reply: ChatflowReply | None = None,
         stream: bool = False,
     ) -> ChatbotAppBlockingResponse | AdvancedChatPausedBlockingResponse | Generator[ChatbotAppStreamResponse]:
         """
-        Handle response.
+        Render the attempt's checked output and surface pipeline failures.
         :param application_generate_entity: application generate entity
         :param workflow: workflow
         :param queue_manager: queue manager
@@ -850,6 +877,7 @@ class AdvancedChatAppGenerator(MessageBasedAppGenerator):
             dialogue_count=self._dialogue_count,
             stream=stream,
             draft_var_saver_factory=draft_var_saver_factory,
+            reply=reply,
         )
 
         try:

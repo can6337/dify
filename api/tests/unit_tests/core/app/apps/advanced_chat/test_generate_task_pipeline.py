@@ -66,6 +66,7 @@ from core.app.entities.task_entities import (
     HumanInputRequiredResponse,
     MessageAudioStreamResponse,
     MessageEndStreamResponse,
+    MessageReplaceStreamResponse,
     MessageStreamResponse,
     PingStreamResponse,
     ReasoningChunkStreamResponse,
@@ -83,7 +84,7 @@ from core.workflow.system_variables import build_system_variables
 from extensions.ext_code_based_extension import code_based_extension
 from graphon.entities import WorkflowStartReason
 from graphon.enums import BuiltinNodeTypes, WorkflowExecutionStatus
-from graphon.file import FileTransferMethod, FileType
+from graphon.file import FILE_MODEL_IDENTITY, FileTransferMethod, FileType
 from graphon.model_runtime.entities.llm_entities import LLMUsage
 from graphon.runtime import RuntimeState, VariablePool
 from libs.datetime_utils import naive_utc_now
@@ -827,6 +828,68 @@ class _RecordingTTSPublisher(AppGeneratorTTSPublisher):
         self.messages.append(message)
 
 
+# spec: workflow-execution/a-chatflow-saves-its-partial-reply-before-showing-the-form
+def test_prepared_chatflow_replays_only_checked_text_to_a_partial_reader(
+    config_overrides: Callable[..., None],
+) -> None:
+    """Read one chunk live, then deliver two cumulative overrides, a delta and the tail once."""
+    config_overrides(MODERATION_BUFFER_SIZE=3)
+    checked: list[str] = []
+
+    def evaluate(text: str) -> ModerationOutputsResult:
+        """Override digits while leaving other checked segments alone."""
+        checked.append(text)
+        return ModerationOutputsResult(flagged=text.isdigit(), action=ModerationAction.OVERRIDDEN, text="***")
+
+    pipeline = _make_pipeline(stream=True)
+    pipeline._workflow_run_id = "run-id"
+    pipeline._base_task_pipeline.output_moderation_handler = OutputModeration(
+        tenant_id="tenant", app_id="app", rule=ModerationRule(type="api", config={}), output_evaluator=evaluate
+    )
+    tts = _RecordingTTSPublisher()
+    runtime = RuntimeState(workflow_id="workflow-id", variable_pool=VariablePool(), start_at=0.0)
+    parts = ["abc", "123", "def", "456", "xy"]
+    events = [QueueTextChunkEvent(text=part) for part in parts]
+    for event in events:
+        pipeline._reply.record(event)
+
+    def message(event: AppQueueEvent) -> MessageQueueMessage:
+        """Address an event to this attempt for speech delivery."""
+        return MessageQueueMessage(
+            task_id="task",
+            app_mode=AppMode.ADVANCED_CHAT,
+            conversation_id="conv-id",
+            message_id="message-id",
+            event=event,
+        )
+
+    output = list(pipeline._handle_text_chunk_event(events[0], tts_publisher=tts, queue_message=message(events[0])))
+    snapshot = pipeline._reply.prepare_pause(runtime)
+    assert snapshot is not None
+    assert snapshot.answer == "abc***def***xy"
+    for event in events[1:]:
+        output.extend(pipeline._handle_text_chunk_event(event, tts_publisher=tts, queue_message=message(event)))
+    output.extend(
+        pipeline._flush_output_moderation(tts_publisher=tts, queue_message=message(QueueWorkflowPausedEvent()))
+    )
+
+    assert checked == parts
+    assert [
+        (r.event, r.answer) for r in output if isinstance(r, MessageStreamResponse | MessageReplaceStreamResponse)
+    ] == [
+        (StreamEvent.MESSAGE, "abc"),
+        (StreamEvent.MESSAGE_REPLACE, "abc***"),
+        (StreamEvent.MESSAGE, "def"),
+        (StreamEvent.MESSAGE_REPLACE, "abc***def***"),
+        (StreamEvent.MESSAGE, "xy"),
+    ]
+    assert [item.event.text for item in tts.messages if isinstance(item.event, QueueTextChunkEvent)] == [
+        "abc",
+        "def",
+        "xy",
+    ]
+
+
 def _queue_direct_reply(
     pipeline: AdvancedChatAppGenerateTaskPipeline, stopped_by: QueueStopEvent.StopBy, text: str
 ) -> None:
@@ -1247,33 +1310,37 @@ class TestAdvancedChatGenerateTaskPipeline:
 
     def test_handle_node_succeeded_event_records_files(self):
         pipeline = _make_pipeline()
-        pipeline._workflow_response_converter.fetch_files_from_node_outputs = lambda outputs: [
-            {"type": "file", "transfer_method": "local"}
-        ]
         pipeline._workflow_response_converter.workflow_node_finish_to_stream_response = lambda **kwargs: "done"
         pipeline._save_output_for_event = lambda event, node_execution_id: None
 
-        event = SimpleNamespace(
+        attachment = {
+            "dify_model_identity": FILE_MODEL_IDENTITY,
+            "type": FileType.IMAGE,
+            "transfer_method": FileTransferMethod.REMOTE_URL,
+            "remote_url": "https://example.com/image.png",
+        }
+        event = QueueNodeSucceededEvent(
             node_type=BuiltinNodeTypes.ANSWER,
-            outputs={"k": "v"},
+            outputs={"file": attachment},
             node_execution_id="exec",
             node_id="node",
+            start_at=naive_utc_now(),
         )
 
         responses = list(pipeline._handle_node_succeeded_event(event))
 
         assert responses == ["done"]
-        assert pipeline._recorded_files
+        assert pipeline._recorded_files == [attachment]
 
     def test_handle_node_succeeded_event_accumulates_reasoning_across_passes(self):
         pipeline = _make_pipeline()
-        pipeline._workflow_response_converter.fetch_files_from_node_outputs = lambda outputs: []
         pipeline._workflow_response_converter.workflow_node_finish_to_stream_response = lambda **kwargs: "done"
         pipeline._save_output_for_event = lambda event, node_execution_id: None
 
-        def _llm_event(reasoning: str):
-            return SimpleNamespace(
+        def _llm_event(reasoning: str) -> QueueNodeSucceededEvent:
+            return QueueNodeSucceededEvent(
                 node_type=BuiltinNodeTypes.LLM,
+                start_at=naive_utc_now(),
                 outputs={"reasoning_content": reasoning},
                 node_execution_id="exec",
                 node_id="llm-1",

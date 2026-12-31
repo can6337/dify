@@ -1,11 +1,12 @@
 import logging
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any, cast, override
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from adapters.chatflow_reply import ChatflowReply
 from core.app.apps.advanced_chat.app_config_manager import AdvancedChatAppConfig
 from core.app.apps.base_app_queue_manager import AppQueueManager
 from core.app.apps.workflow.command_channels import (
@@ -22,6 +23,7 @@ from core.app.entities.app_invoke_entities import (
     get_credit_usage_app_type,
 )
 from core.app.entities.queue_entities import (
+    AppQueueEvent,
     QueueAnnotationReplyEvent,
     QueueStopEvent,
     QueueTextChunkEvent,
@@ -78,7 +80,9 @@ class AdvancedChatAppRunner(WorkflowBasedAppRunner):
         execution_driver: WorkflowRunDriver | None = None,
         graph_runtime_state: RuntimeState | None = None,
         response_stream_filter: ResponseStreamFilter | None = None,
+        reply: ChatflowReply | None = None,
     ):
+        """Attach the optional shared reply only to the current worker attempt."""
         super().__init__(
             queue_manager=queue_manager,
             knowledge_retrieval=knowledge_retrieval,
@@ -95,6 +99,15 @@ class AdvancedChatAppRunner(WorkflowBasedAppRunner):
         self._app = app
         self._resume_graph_runtime_state = graph_runtime_state
         self._response_stream_filter = response_stream_filter
+        self.reply = reply
+        self.release_task: Callable[[], None] | None = None
+
+    @override
+    def _publish_event(self, event: AppQueueEvent) -> None:
+        """Record reply contributions before exposing each ordered event to a live reader."""
+        if self.reply is not None:
+            self.reply.record(event)
+        super()._publish_event(event)
 
     @override
     def prepare(self) -> PreparedWorkflowRun | None:

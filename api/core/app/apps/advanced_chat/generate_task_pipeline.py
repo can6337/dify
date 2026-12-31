@@ -1,6 +1,4 @@
-import json
 import logging
-import time
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -9,11 +7,10 @@ from threading import Thread
 from typing import Any
 
 from dify_trace_sdk.events import MessageCompleted
-from pydantic import OnErrorOmit, TypeAdapter, ValidationError
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
-from typing_extensions import TypedDict
 
+from adapters.chatflow_reply import ChatflowReply
 from core.app.apps.base_app_queue_manager import AppQueueManager, PublishFrom
 from core.app.apps.common.graph_runtime_state_support import GraphRuntimeStateSupport
 from core.app.apps.common.workflow_response_converter import WorkflowResponseConverter
@@ -21,7 +18,6 @@ from core.app.apps.draft_variable_saver import DraftVariableSaverFactory
 from core.app.apps.exc import AppGenerateError
 from core.app.entities.app_invoke_entities import (
     AdvancedChatAppGenerateEntity,
-    InvokeFrom,
     get_credit_usage_app_type,
 )
 from core.app.entities.queue_entities import (
@@ -70,64 +66,22 @@ from core.app.entities.task_entities import (
     ReasoningChunkStreamResponse,
     StreamResponse,
     WorkflowPauseStreamResponse,
-    WorkflowTaskState,
 )
-from core.app.task_pipeline.based_generate_task_pipeline import BasedGenerateTaskPipeline
-from core.app.task_pipeline.message_cycle_manager import MessageCycleManager
 from core.base.tts import AppGeneratorTTSPublisher
 from core.db.session_factory import session_factory
-from core.workflow.file_reference import resolve_file_record_id
 from core.workflow.nodes.human_input.pause_reason import HumanInputRequired
 from core.workflow.system_variables import build_system_variables
 from enums.creator import CreatorUserRole
 from graphon.enums import WorkflowExecutionStatus
-from graphon.file import FileTransferMethod
-from graphon.model_runtime.entities.llm_entities import LLMUsage
-from graphon.model_runtime.utils.encoders import jsonable_encoder
-from graphon.nodes import BuiltinNodeTypes
 from graphon.runtime import RuntimeState
-from libs.datetime_utils import naive_utc_now
-from models import Account, Conversation, EndUser, Message, MessageFile
-from models.enums import MessageFileBelongsTo, MessageStatus
+from models import Account, Conversation, EndUser, Message
+from models.enums import MessageStatus
 from models.execution_extra_content import HumanInputContent
 from models.model import AppMode
 from models.workflow import Workflow, WorkflowRun
-from repositories.file.upload_file_repository import lock_and_validate_owned_upload_files_in_session
-from services.file_reference_parser import trusted_upload_file_ids
-from services.knowledge.entities.citation import RetrievalSourceMetadata
+from repositories.workflow.chatflow_reply import stage_chatflow_reply
 
 logger = logging.getLogger(__name__)
-
-
-class _PausedMessageMetadata(TypedDict, total=False):
-    """Fields accumulated across attempts. Ignore invalid legacy entries independently."""
-
-    retriever_resources: OnErrorOmit[list[OnErrorOmit[RetrievalSourceMetadata]]]
-    reasoning: OnErrorOmit[dict[str, OnErrorOmit[str]]]
-
-
-_paused_metadata = TypeAdapter(_PausedMessageMetadata)
-
-
-def _has_citation_details(source: RetrievalSourceMetadata) -> bool:
-    """Restore identifiable or displayable sources, ignoring empty entries and bare scores or ranks."""
-    if source.knowledge_fs_citation or source.files:
-        return True
-    return any(
-        value and value.strip()
-        for value in (
-            source.dataset_id,
-            source.dataset_name,
-            source.document_id,
-            source.document_asset_id,
-            source.document_name,
-            source.segment_id,
-            source.index_node_hash,
-            source.content,
-            source.title,
-            source.summary,
-        )
-    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,13 +151,17 @@ class AdvancedChatAppGenerateTaskPipeline(GraphRuntimeStateSupport):
         stream: bool,
         dialogue_count: int,
         draft_var_saver_factory: DraftVariableSaverFactory,
+        reply: ChatflowReply | None = None,
     ):
-        """Build an attempt from loaded snapshots, restoring only a paused message's reply."""
-        self._base_task_pipeline = BasedGenerateTaskPipeline(
-            application_generate_entity=application_generate_entity,
+        """Use the runner's reply for resumable turns or a local accumulator for standalone responses."""
+        self._reply = reply or ChatflowReply(
+            entity=application_generate_entity,
             queue_manager=queue_manager,
             stream=stream,
+            conversation_id=conversation.id,
+            message=message,
         )
+        self._base_task_pipeline = self._reply.pipeline
 
         match user:
             case EndUser():
@@ -233,13 +191,9 @@ class AdvancedChatAppGenerateTaskPipeline(GraphRuntimeStateSupport):
             system_variables=self._workflow_system_variables,
         )
 
-        self._task_state = WorkflowTaskState()
-        self._message_cycle_manager = MessageCycleManager(
-            application_generate_entity=application_generate_entity, task_state=self._task_state
-        )
-
+        self._task_state = self._reply.state
+        self._message_cycle_manager = self._reply.manager
         self._application_generate_entity = application_generate_entity
-        self._seed_task_state_from_message(message)
         self._workflow_id = workflow.id
         self._workflow_features_dict = workflow.features_dict
         self._workflow_tenant_id = workflow.tenant_id
@@ -248,36 +202,12 @@ class AdvancedChatAppGenerateTaskPipeline(GraphRuntimeStateSupport):
         self._message_id = message.id
         self._message_created_at = int(message.created_at.timestamp())
         self._conversation_name_generate_thread: Thread | None = None
-        self._recorded_files: list[Mapping[str, Any]] = []
+        self._recorded_files = self._reply.files
         self._workflow_run_id: str = ""
         self._draft_var_saver_factory = draft_var_saver_factory
         self._graph_runtime_state: RuntimeState | None = None
         self._message_saved_on_pause = False
         self._seed_graph_runtime_state_from_queue_manager()
-
-    def _seed_task_state_from_message(self, message: MessageSnapshot) -> None:
-        """Seed a new task from a paused message, even before its first text chunk.
-
-        Ignore malformed metadata without losing the answer or other valid entries.
-        Use the same citation rules as live retrieval. Cumulative usage comes from the runtime.
-        """
-        if message.status != MessageStatus.PAUSED:
-            return
-        self._task_state.answer = message.answer
-        if not message.message_metadata:
-            return
-        try:
-            saved = _paused_metadata.validate_json(message.message_metadata)
-        except ValidationError:
-            logger.warning("Skipping unreadable paused metadata for message %s", message.id)
-            return
-
-        self._task_state.metadata.reasoning = saved.get("reasoning", {})
-        sources = [source for source in saved.get("retriever_resources", []) if _has_citation_details(source)]
-        if sources and self._application_generate_entity.app_config.additional_features:
-            self._message_cycle_manager.handle_retriever_resources(
-                QueueRetrieverResourcesEvent(retriever_resources=sources)
-            )
 
     def process(
         self,
@@ -499,13 +429,14 @@ class AdvancedChatAppGenerateTaskPipeline(GraphRuntimeStateSupport):
         event: QueueWorkflowStartedEvent,
         **kwargs,
     ) -> Generator[StreamResponse]:
-        """Handle workflow started events."""
+        """Bind the run once. A late reader of a prepared turn leaves the current message untouched."""
         runtime_state = self._resolve_graph_runtime_state()
         run_id = self._extract_workflow_run_id(runtime_state)
         self._workflow_run_id = run_id
 
-        with self._database_session() as session:
-            session.execute(update(Message).where(Message.id == self._message_id).values(workflow_run_id=run_id))
+        if not self._reply.prepared:
+            with self._database_session() as session:
+                session.execute(update(Message).where(Message.id == self._message_id).values(workflow_run_id=run_id))
 
         workflow_start_resp = self._workflow_response_converter.workflow_start_to_stream_response(
             task_id=self._application_generate_entity.task_id,
@@ -542,23 +473,8 @@ class AdvancedChatAppGenerateTaskPipeline(GraphRuntimeStateSupport):
             yield node_start_resp
 
     def _handle_node_succeeded_event(self, event: QueueNodeSucceededEvent, **kwargs) -> Generator[StreamResponse]:
-        """Handle node succeeded events."""
-        # Record files if it's an answer node or end node
-        if event.node_type in [BuiltinNodeTypes.ANSWER, BuiltinNodeTypes.END, BuiltinNodeTypes.LLM]:
-            self._recorded_files.extend(
-                self._workflow_response_converter.fetch_files_from_node_outputs(event.outputs or {})
-            )
-
-        # Collect terminal reasoning (separated mode) per LLM node id for persistence. This is the
-        # authoritative source (outputs.reasoning_content), decoupled from the live delta stream.
-        # Accumulate across iteration/loop passes (same node_id) to match the live stream, which
-        # appends every pass under the same key — overwriting would keep only the last pass.
-        if event.node_type == BuiltinNodeTypes.LLM:
-            reasoning_content = (event.outputs or {}).get("reasoning_content")
-            if isinstance(reasoning_content, str) and reasoning_content:
-                self._task_state.metadata.reasoning[event.node_id] = (
-                    self._task_state.metadata.reasoning.get(event.node_id, "") + reasoning_content
-                )
+        """Accumulate files and reasoning once, then render and save the completed node."""
+        self._reply.consume(event)
 
         node_finish_resp = self._workflow_response_converter.workflow_node_finish_to_stream_response(
             event=event,
@@ -601,56 +517,27 @@ class AdvancedChatAppGenerateTaskPipeline(GraphRuntimeStateSupport):
         A replacement is then the only chunk, including for speech. Only a running
         graph needs an output moderation stop.
         """
-        delta_text = event.text
-        if delta_text is None:
+        chunk = self._reply.consume(event, started=bool(self._workflow_run_id))
+        if chunk is None:
             return
-
-        handler = self._base_task_pipeline.output_moderation_handler
-        if handler is not None and handler.should_direct_output():
-            return
-        delta_text, replacement = (
-            handler.append_new_token(delta_text, prefix=self._task_state.answer)
-            if handler is not None
-            else (delta_text, None)
-        )
-        if replacement is not None and not self._workflow_run_id:
-            delta_text = replacement
-        elif replacement is not None:
-            had_answer = bool(self._task_state.answer)
-            self._task_state.answer = replacement
-            if had_answer:
-                yield self._message_cycle_manager.message_replace_to_stream_response(answer=replacement)
-            else:
-                yield self._message_cycle_manager.message_to_stream_response(
-                    answer=replacement, message_id=self._message_id
+        if chunk.replace_answer:
+            yield self._message_cycle_manager.message_replace_to_stream_response(answer=chunk.text)
+        else:
+            if chunk.speak and tts_publisher and queue_message:
+                tts_publisher.publish(
+                    queue_message
+                    if chunk.text == event.text
+                    else replace(queue_message, event=replace(event, text=chunk.text))
                 )
-            if handler is not None and handler.should_direct_output():
-                self._base_task_pipeline.queue_manager.publish(
-                    QueueStopEvent(stopped_by=QueueStopEvent.StopBy.OUTPUT_MODERATION), PublishFrom.TASK_PIPELINE
-                )
-            return
-
-        if not delta_text:
-            return
-
-        current_time = time.perf_counter()
-        if self._task_state.first_token_time is None and delta_text.strip():
-            self._task_state.first_token_time = current_time
-            self._task_state.is_streaming_response = True
-
-        if delta_text.strip():
-            self._task_state.last_token_time = current_time
-
-        # Only publish tts message at text chunk streaming
-        if tts_publisher and queue_message:
-            tts_publisher.publish(
-                queue_message if handler is None else replace(queue_message, event=replace(event, text=delta_text))
+            yield self._message_cycle_manager.message_to_stream_response(
+                answer=chunk.text,
+                message_id=self._message_id,
+                from_variable_selector=event.from_variable_selector if chunk.speak else None,
             )
-
-        self._task_state.answer += delta_text
-        yield self._message_cycle_manager.message_to_stream_response(
-            answer=delta_text, message_id=self._message_id, from_variable_selector=event.from_variable_selector
-        )
+        if chunk.stop:
+            self._base_task_pipeline.queue_manager.publish(
+                QueueStopEvent(stopped_by=QueueStopEvent.StopBy.OUTPUT_MODERATION), PublishFrom.TASK_PIPELINE
+            )
 
     def _handle_reasoning_chunk_event(self, event: QueueReasoningChunkEvent, **kwargs) -> Generator[StreamResponse]:
         """Handle out-of-band reasoning chunk events.
@@ -800,6 +687,16 @@ class AdvancedChatAppGenerateTaskPipeline(GraphRuntimeStateSupport):
             task_id=self._application_generate_entity.task_id,
             graph_runtime_state=validated_state,
         )
+        if self._reply.prepared:
+            # Only the worker can publish this event, after the checkpoint and
+            # message commit. A later attempt may already own the same message.
+            self._message_saved_on_pause = True
+        else:
+            self._save_standalone_pause(event, validated_state)
+        yield from responses
+
+    def _save_standalone_pause(self, event: QueueWorkflowPausedEvent, validated_state: RuntimeState) -> None:
+        """For a pipeline without a prepared checkpoint, save the checked reply before delivery."""
         for reason in event.reasons:
             if isinstance(reason, HumanInputRequired):
                 self._persist_human_input_extra_content(form_id=reason.form_id)
@@ -821,7 +718,6 @@ class AdvancedChatAppGenerateTaskPipeline(GraphRuntimeStateSupport):
                 message.status = MessageStatus.PAUSED
         self._message_saved_on_pause = True
         self._base_task_pipeline.queue_manager.publish(QueueAdvancedChatMessageEndEvent(), PublishFrom.TASK_PIPELINE)
-        yield from responses
 
     def _handle_workflow_failed_event(
         self,
@@ -862,7 +758,8 @@ class AdvancedChatAppGenerateTaskPipeline(GraphRuntimeStateSupport):
 
         A preset or annotation reply completes before the graph starts. Check its pending text
         before delivery and persistence, propagating failures without completing the message.
-        A stopped graph retains only the answer already delivered.
+        A stopped graph retains only the answer already delivered. A late
+        listener stop cannot overwrite a pause already owned by the worker.
         """
         resolved_state = None
         if self._workflow_run_id:
@@ -877,9 +774,10 @@ class AdvancedChatAppGenerateTaskPipeline(GraphRuntimeStateSupport):
                 error=event.get_stop_reason(),
             )
 
-            with self._database_session() as session:
-                self._save_message(session=session, graph_runtime_state=resolved_state)
-            self._emit_message_trace()
+            if self._reply.claim_stop():
+                with self._database_session() as session:
+                    self._save_message(session=session, graph_runtime_state=resolved_state)
+                self._emit_message_trace()
 
             if event.stopped_by == QueueStopEvent.StopBy.OUTPUT_MODERATION:
                 yield self._message_end_to_stream_response()
@@ -904,25 +802,18 @@ class AdvancedChatAppGenerateTaskPipeline(GraphRuntimeStateSupport):
         queue_message: WorkflowQueueMessage | MessageQueueMessage | None = None,
     ) -> Generator[StreamResponse]:
         """Check and deliver the pending tail before a terminal event, without persisting or completing the message."""
-        output_moderation_answer = self._base_task_pipeline.handle_output_moderation_when_task_finished(
-            self._task_state.answer
-        )
-        if output_moderation_answer is not None:
-            delivered_answer = self._task_state.answer
-            self._task_state.answer = output_moderation_answer
-            if output_moderation_answer != delivered_answer:
-                if output_moderation_answer.startswith(delivered_answer):
-                    tail = output_moderation_answer[len(delivered_answer) :]
-                    if tts_publisher and queue_message:
-                        tts_publisher.publish(replace(queue_message, event=QueueTextChunkEvent(text=tail)))
-                    yield self._message_cycle_manager.message_to_stream_response(
-                        answer=tail, message_id=self._message_id
-                    )
-                else:
-                    yield self._message_cycle_manager.message_replace_to_stream_response(
-                        answer=output_moderation_answer,
-                        reason=QueueMessageReplaceEvent.MessageReplaceReason.OUTPUT_MODERATION,
-                    )
+        if (tail := self._reply.take_tail()) is None:
+            return
+        delivered_answer, checked_answer = tail
+        if checked_answer.startswith(delivered_answer):
+            delta = checked_answer[len(delivered_answer) :]
+            if tts_publisher and queue_message:
+                tts_publisher.publish(replace(queue_message, event=QueueTextChunkEvent(text=delta)))
+            yield self._message_cycle_manager.message_to_stream_response(answer=delta, message_id=self._message_id)
+        else:
+            yield self._message_cycle_manager.message_replace_to_stream_response(
+                answer=checked_answer, reason=QueueMessageReplaceEvent.MessageReplaceReason.OUTPUT_MODERATION
+            )
 
     def _handle_advanced_chat_message_end_event(
         self,
@@ -948,8 +839,8 @@ class AdvancedChatAppGenerateTaskPipeline(GraphRuntimeStateSupport):
     def _handle_retriever_resources_event(
         self, event: QueueRetrieverResourcesEvent, **kwargs
     ) -> Generator[StreamResponse]:
-        """Handle retriever resources events."""
-        self._message_cycle_manager.handle_retriever_resources(event)
+        """Accumulate visible citations once, including events prepared before delivery."""
+        self._reply.consume(event)
         yield from ()
 
     def _handle_annotation_reply_event(self, event: QueueAnnotationReplyEvent, **kwargs) -> Generator[StreamResponse]:
@@ -1152,84 +1043,10 @@ class AdvancedChatAppGenerateTaskPipeline(GraphRuntimeStateSupport):
             logger.debug("Conversation name generation running as daemon thread")
 
     def _save_message(self, *, session: Session, graph_runtime_state: RuntimeState | None = None):
+        """Lock this turn and stage a terminal or standalone reply in the caller's transaction."""
         message = self._get_message(session=session, lock=True)
-        if message is None:
-            return
-
-        resolved_files = []
-        for file in self._recorded_files:
-            reference = file.get("reference") or file.get("related_id")
-            file_id = resolve_file_record_id(reference if isinstance(reference, str) else None)
-            resolved_files.append((file, file_id))
-        answer_text = self._task_state.answer
-        introduced_answer_file_ids = trusted_upload_file_ids(answer_text) - trusted_upload_file_ids(message.answer)
-        locked_upload_files = lock_and_validate_owned_upload_files_in_session(
-            session,
-            tenant_id=self._workflow_tenant_id,
-            upload_file_ids=tuple(
-                sorted(
-                    {
-                        file_id
-                        for file, file_id in resolved_files
-                        if file_id is not None and file["transfer_method"] != FileTransferMethod.TOOL_FILE
-                    }
-                    | introduced_answer_file_ids
-                )
-            ),
-        )
-
-        if message.status == MessageStatus.PAUSED:
-            message.status = MessageStatus.NORMAL
-
-        message.answer = answer_text
-        message.updated_at = naive_utc_now()
-        message.provider_response_latency = time.perf_counter() - self._base_task_pipeline.start_at
-
-        # Set usage first before dumping metadata
-        if graph_runtime_state and graph_runtime_state.llm_usage:
-            usage = graph_runtime_state.llm_usage
-            message.message_tokens = usage.prompt_tokens
-            message.message_unit_price = usage.prompt_unit_price
-            message.message_price_unit = usage.prompt_price_unit
-            message.answer_tokens = usage.completion_tokens
-            message.answer_unit_price = usage.completion_unit_price
-            message.answer_price_unit = usage.completion_price_unit
-            message.total_price = usage.total_price
-            message.currency = usage.currency
-            self._task_state.metadata.usage = usage
-        else:
-            usage = LLMUsage.empty_usage()
-            self._task_state.metadata.usage = usage
-
-        # Add streaming metrics to usage if available
-        if self._task_state.is_streaming_response and self._task_state.first_token_time:
-            start_time = self._base_task_pipeline.start_at
-            first_token_time = self._task_state.first_token_time
-            last_token_time = self._task_state.last_token_time or first_token_time
-            usage.time_to_first_token = round(first_token_time - start_time, 3)
-            usage.time_to_generate = round(last_token_time - first_token_time, 3)
-
-        metadata = self._task_state.metadata.model_dump()
-        message.message_metadata = json.dumps(jsonable_encoder(metadata))
-        message_files: list[MessageFile] = []
-        for file, file_id in resolved_files:
-            if file_id is not None and file["transfer_method"] != FileTransferMethod.TOOL_FILE:
-                file_id = locked_upload_files[file_id].id
-            message_files.append(
-                MessageFile(
-                    message_id=message.id,
-                    type=file["type"],
-                    transfer_method=file["transfer_method"],
-                    url=file["remote_url"],
-                    belongs_to=MessageFileBelongsTo.ASSISTANT,
-                    upload_file_id=file_id,
-                    created_by_role=CreatorUserRole.ACCOUNT
-                    if message.invoke_from in {InvokeFrom.EXPLORE, InvokeFrom.DEBUGGER}
-                    else CreatorUserRole.END_USER,
-                    created_by=message.from_account_id or message.from_end_user_id or "",
-                )
-            )
-        session.add_all(message_files)
+        if message is not None:
+            stage_chatflow_reply(session, message, self._reply.snapshot(graph_runtime_state, self._recorded_files))
 
     def _emit_message_trace(self) -> None:
         """Report the finished message once its records are committed."""
