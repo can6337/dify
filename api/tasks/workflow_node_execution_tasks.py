@@ -22,11 +22,17 @@ from graphon.entities.workflow_node_execution import (
 from graphon.enums import WorkflowNodeExecutionStatus
 from graphon.workflow_type_encoder import WorkflowRuntimeTypeConverter
 from models import WorkflowNodeExecutionModel
-from models.workflow import WorkflowNodeExecutionTriggeredFrom
+from models.workflow import WorkflowNodeExecutionTriggeredFrom, WorkflowRun
 from repositories.workflow.upload_file_references import lock_new_workflow_upload_file_references
 from repositories.workflow_run_control import apply_workflow_stop_to_node, get_stopped_workflow_run
 
 logger = logging.getLogger(__name__)
+
+_LIVE_STATUSES = (
+    WorkflowNodeExecutionStatus.RUNNING,
+    WorkflowNodeExecutionStatus.PAUSED,
+    WorkflowNodeExecutionStatus.RETRY,
+)
 
 
 @shared_task(queue="workflow_storage", bind=True, max_retries=3, default_retry_delay=60)
@@ -39,23 +45,19 @@ def save_workflow_node_executions_task(
     creator_user_id: str,
     creator_user_role: str,
 ) -> bool:
-    """Upsert an owner-scoped cleanup batch atomically, including missing start rows."""
+    """Upsert an owner-scoped batch atomically, preserving finished rows against delayed progress."""
     try:
         executions = [DifyWorkflowNodeExecution.model_validate(data) for data in executions_data]
         if not executions:
             return True
         with session_factory.create_session() as session, session.begin():
+            # Lock runs before nodes, but keep the delivered status until the existing row is checked.
+            stopped_runs: dict[str | None, WorkflowRun | None] = {}
             for execution in executions:
-                if execution.status in (
-                    WorkflowNodeExecutionStatus.RUNNING,
-                    WorkflowNodeExecutionStatus.PAUSED,
-                    WorkflowNodeExecutionStatus.RETRY,
-                ):
-                    apply_workflow_stop_to_node(
-                        execution,
-                        get_stopped_workflow_run(
-                            session, tenant_id=tenant_id, workflow_run_id=execution.workflow_execution_id, lock=True
-                        ),
+                run_id = execution.workflow_execution_id
+                if execution.status in _LIVE_STATUSES and run_id not in stopped_runs:
+                    stopped_runs[run_id] = get_stopped_workflow_run(
+                        session, tenant_id=tenant_id, workflow_run_id=run_id, lock=True
                     )
             query = WorkflowNodeExecutionModel.preload_offload_data(select(WorkflowNodeExecutionModel)).where(
                 WorkflowNodeExecutionModel.tenant_id == tenant_id,
@@ -78,7 +80,9 @@ def save_workflow_node_executions_task(
             }
             for execution in executions:
                 existing = existing_models.get(execution.id)
+                stopped_run = stopped_runs.get(execution.workflow_execution_id)
                 if existing is None:
+                    apply_workflow_stop_to_node(execution, stopped_run)
                     node_execution = _create_node_execution_from_domain(
                         execution,
                         tenant_id,
@@ -101,7 +105,7 @@ def save_workflow_node_executions_task(
                     continue
                 inputs, process_data, outputs = existing.inputs, existing.process_data, existing.outputs
                 execution_metadata = existing.execution_metadata
-                _update_node_execution_from_domain(existing, execution)
+                _update_node_execution_from_domain(existing, execution, stopped_run=stopped_run)
                 if existing.inputs_truncated:
                     existing.inputs = inputs
                 if existing.process_data_truncated:
@@ -150,23 +154,18 @@ def save_workflow_node_execution_task(
         creator_user_role: Role of the user who created the execution
 
     Returns:
-        True if successful, False otherwise
+        True after committing the snapshot or ignoring delayed progress on a finished node.
+        On failure, roll back and request a retry.
     """
     try:
         with session_factory.create_session() as session:
             # Deserialize execution data
             execution = DifyWorkflowNodeExecution.model_validate(execution_data)
 
-            if execution.status in (
-                WorkflowNodeExecutionStatus.RUNNING,
-                WorkflowNodeExecutionStatus.PAUSED,
-                WorkflowNodeExecutionStatus.RETRY,
-            ):
-                apply_workflow_stop_to_node(
-                    execution,
-                    get_stopped_workflow_run(
-                        session, tenant_id=tenant_id, workflow_run_id=execution.workflow_execution_id, lock=True
-                    ),
+            stopped_run = None
+            if execution.status in _LIVE_STATUSES:
+                stopped_run = get_stopped_workflow_run(
+                    session, tenant_id=tenant_id, workflow_run_id=execution.workflow_execution_id, lock=True
                 )
 
             # Check if node execution already exists
@@ -189,7 +188,7 @@ def save_workflow_node_execution_task(
                     existing_execution.execution_metadata,
                 )
                 # Update existing node execution
-                _update_node_execution_from_domain(existing_execution, execution)
+                _update_node_execution_from_domain(existing_execution, execution, stopped_run=stopped_run)
                 lock_new_workflow_upload_file_references(
                     session,
                     tenant_id=tenant_id,
@@ -205,6 +204,7 @@ def save_workflow_node_execution_task(
                 logger.debug("Updated existing workflow node execution: %s", execution.id)
             else:
                 # Create new node execution
+                apply_workflow_stop_to_node(execution, stopped_run)
                 node_execution = _create_node_execution_from_domain(
                     execution=execution,
                     tenant_id=tenant_id,
@@ -292,22 +292,29 @@ def _create_node_execution_from_domain(
     return node_execution
 
 
-def _update_node_execution_from_domain(node_execution: WorkflowNodeExecutionModel, execution: WorkflowNodeExecution):
+def _update_node_execution_from_domain(
+    node_execution: WorkflowNodeExecutionModel,
+    execution: WorkflowNodeExecution,
+    *,
+    stopped_run: WorkflowRun | None = None,
+) -> None:
+    """Apply a snapshot to its locked row unless delayed progress would replace a finished result.
+
+    Check the delivered status before a workflow stop can turn progress into a failure.
+    Paused nodes may have a finish time and still resume. Explicit terminal updates remain valid.
     """
-    Update a WorkflowNodeExecutionModel database model from a WorkflowNodeExecution domain entity.
-    """
-    # Cleanup can insert the terminal row before its queued start is delivered.
     if (
-        node_execution.status == WorkflowNodeExecutionStatus.FAILED
+        execution.status in _LIVE_STATUSES
         and node_execution.finished_at is not None
-        and execution.status
+        and node_execution.status
         in (
-            WorkflowNodeExecutionStatus.RUNNING,
-            WorkflowNodeExecutionStatus.PAUSED,
-            WorkflowNodeExecutionStatus.RETRY,
+            WorkflowNodeExecutionStatus.SUCCEEDED,
+            WorkflowNodeExecutionStatus.FAILED,
+            WorkflowNodeExecutionStatus.EXCEPTION,
         )
     ):
         return
+    apply_workflow_stop_to_node(execution, stopped_run)
     if isinstance(execution, DifyWorkflowNodeExecution):
         if execution.triggered_from_workflow_id is not None:
             node_execution.triggered_from_workflow_id = execution.triggered_from_workflow_id

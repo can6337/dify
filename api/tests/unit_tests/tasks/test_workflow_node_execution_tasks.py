@@ -373,6 +373,7 @@ def test_task_repeated_delivery_updates_one_row(
     assert persisted.created_at == created_at.replace(tzinfo=None)
 
 
+# spec: workflow-runs-and-retention/delayed-progress-preserves-finished-node-traces
 @pytest.mark.parametrize("writer", ["celery", "celery-batch", "sql", "sql-batch", "sql-data"])
 @pytest.mark.parametrize("existing", [False, True])
 def test_delayed_nonterminal_node_write_cannot_revive_or_insert_a_live_node_after_stop(
@@ -449,6 +450,8 @@ def test_delayed_nonterminal_node_write_cannot_revive_or_insert_a_live_node_afte
             assert stored.status == WorkflowNodeExecutionStatus.FAILED
             assert stored.finished_at == finished_at
             assert stored.error == "User requested stop"
+            if existing and writer.startswith("celery"):
+                assert stored.outputs_dict == {"old": "output"}
 
 
 @pytest.mark.parametrize(

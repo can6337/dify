@@ -665,6 +665,43 @@ class TestWorkflowNodeExecutionBatchCases:
                 for row in session.scalars(select(WorkflowNodeExecutionModel))
             )
 
+    # spec: workflow-runs-and-retention/delayed-progress-preserves-finished-node-traces
+    @staticmethod
+    def test_delayed_progress_preserves_the_completed_node_result(
+        sqlite_session_factory: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        queued: list[dict[str, object]] = []
+        monkeypatch.setattr(save_workflow_node_execution_task, "delay", lambda **kwargs: queued.append(kwargs))
+        repository = _run_repository(sqlite_session_factory, make_account()).for_workflow_tool("source-app")
+
+        for status, error in (
+            (WorkflowNodeExecutionStatus.SUCCEEDED, None),
+            (WorkflowNodeExecutionStatus.EXCEPTION, "handled failure"),
+        ):
+            execution = _execution()
+            repository.save(execution)
+            execution.status = WorkflowNodeExecutionStatus.RETRY
+            execution.error = "first attempt failed"
+            repository.save_with_execution_data(execution)
+            execution.status = status
+            execution.error = error
+            execution.outputs = {"answer": "final"}
+            execution.finished_at = datetime(2026, 9, 23, 0, 0, 1)
+            repository.save_with_execution_data(execution)
+
+            for kwargs in reversed(queued):
+                content_type, encoding, payload = dumps(kwargs, serializer="json")
+                save_workflow_node_execution_task.run(**loads(payload, content_type, encoding, accept={content_type}))
+            queued.clear()
+
+            with sqlite_session_factory() as session:
+                row = session.get(WorkflowNodeExecutionModel, execution.id)
+                assert row is not None
+                assert row.status == status
+                assert row.error == error
+                assert row.outputs_dict == execution.outputs
+                assert row.finished_at == execution.finished_at
+
     @staticmethod
     @pytest.mark.parametrize(
         "status",
