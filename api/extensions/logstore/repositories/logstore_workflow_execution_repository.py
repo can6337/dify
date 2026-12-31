@@ -11,7 +11,6 @@ from core.repositories.sqlalchemy_workflow_execution_repository import SQLAlchem
 from enums.creator import CreatorUserRole
 from extensions.logstore.aliyun_logstore import AliyunLogStore
 from graphon.entities import WorkflowExecution
-from graphon.enums import WorkflowExecutionStatus
 from graphon.workflow_type_encoder import WorkflowRuntimeTypeConverter
 from models import (
     Account,
@@ -207,7 +206,7 @@ class LogstoreWorkflowExecutionRepository(WorkflowExecutionRepository):
                 execution = TimedWorkflowExecution.model_validate(
                     {
                         **execution.model_dump(),
-                        "status": WorkflowExecutionStatus.STOPPED,
+                        "status": stopped.status,
                         "error_message": stopped.error,
                         "outputs": stopped.outputs_dict,
                         "finished_at": stopped.finished_at,
