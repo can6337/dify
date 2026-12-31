@@ -16,7 +16,7 @@ from typing import NamedTuple, cast
 
 from pydantic import JsonValue
 from sqlalchemy import Select, and_, or_, select
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm import Session, defer, sessionmaker
 
 from configs import dify_config
 from core.memory.token_buffer_memory import PreparedHistory, TokenBufferMemory
@@ -79,7 +79,11 @@ class MessageRepository:
         limit: int,
         installed_app: InstalledAppRef | None,
     ) -> MessagePage[MessageSource[MessageRecord]]:
-        """Read an actor's live conversation as detached database snapshots."""
+        """Read detached history without the saved model prompt or its overrides.
+
+        A prompt can contain the whole conversation so far. Only the separate
+        Console diagnostic projection needs that payload.
+        """
         with self._session_factory() as session:
             app = self._require_page_app(
                 session, app_id=app_id, app_owner_tenant_id=app_owner_tenant_id, installed_app=installed_app
@@ -94,6 +98,10 @@ class MessageRepository:
                 conversation_id=conversation_id,
                 first_id=first_id,
                 use_id_tiebreaker=installed_app is not None,
+            )
+            statement = statement.options(
+                defer(Message.message, raiseload=True),
+                defer(Message.override_model_configs, raiseload=True),
             )
             messages = list(session.scalars(statement.limit(limit + 1)))
             has_more = len(messages) > limit
@@ -251,22 +259,23 @@ class MessageRepository:
     ) -> Select[tuple[Message]]:
         statement = select(Message).where(Message.app_id == app_id, Message.conversation_id == conversation_id)
         if first_id:
-            first_message = session.scalar(statement.where(Message.id == first_id))
-            if first_message is None:
+            cursor = session.execute(
+                statement.with_only_columns(Message.id, Message.created_at).where(Message.id == first_id)
+            ).one_or_none()
+            if cursor is None:
                 raise FirstMessageNotExistsError(
                     f"The first_id cursor {first_id} does not belong to conversation {conversation_id}"
                 )
+            cursor_id, cursor_time = cursor
             if use_id_tiebreaker:
                 statement = statement.where(
                     or_(
-                        Message.created_at < first_message.created_at,
-                        and_(Message.created_at == first_message.created_at, Message.id < first_message.id),
+                        Message.created_at < cursor_time,
+                        and_(Message.created_at == cursor_time, Message.id < cursor_id),
                     )
                 )
             else:
-                statement = statement.where(
-                    Message.created_at < first_message.created_at, Message.id != first_message.id
-                )
+                statement = statement.where(Message.created_at < cursor_time, Message.id != cursor_id)
         # Explore already uses an ID tiebreaker; the other entrypoints retain timestamp-only cursors.
         statement = statement.order_by(Message.created_at.desc())
         return statement.order_by(Message.id.desc()) if use_id_tiebreaker else statement
