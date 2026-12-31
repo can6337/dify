@@ -111,6 +111,16 @@ Executed `Answer` nodes SHALL be non-terminal and directly concatenate rendered 
 - **WHEN** `If/Else` chooses `false` and parallel `Iteration` items `0`, `1`, and `2` complete out of order
 - **THEN** `Answer A` emits nothing, `Answer B` flushes its buffered output in template order once `false` is selected, and the parallel `Iteration` replies stream strictly in order `0, 1, 2`
 
+### Requirement: Deduplicate classic knowledge citations by segment
+
+When citations are enabled, a Chatflow reply in one uninterrupted execution SHALL retain the first citation for each distinct combination of dataset, document and segment IDs, in order of first appearance within and across `LLM` contexts. When only dataset and document IDs are available, the reply SHALL retain all passages from the first context citing that document.
+
+#### Scenario: Chatflow cites distinct segments across LLM contexts
+
+- **GIVEN** a Chatflow with citations enabled
+- **WHEN** two `LLM` contexts cite segments `A, B` and `B, C` of the same document
+- **THEN** the final reply and saved message cite `A, B, C` once each at positions `1, 2, 3`
+
 ### Requirement: Short-circuit or replace Chatflow replies on moderation and annotation matches
 
 On a fresh Chatflow turn (excluding resumptions and targeted debug runs), input moderation MAY sanitize inputs in place or block execution with a preset reply without running the graph; if input moderation passes and an annotation reply matches, Chatflow SHALL return the annotation answer directly without running the graph. During execution, output moderation SHALL monitor streamed `Answer` content, replace flagged text, and stop execution when direct output is configured.
