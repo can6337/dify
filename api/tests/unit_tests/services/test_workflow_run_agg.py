@@ -9,6 +9,7 @@ import pytest
 from cryptography.fernet import Fernet
 from dify_agent.protocol import DestroyExecutionBindingRequest
 from sqlalchemy import Engine, select
+from sqlalchemy import event as sqlalchemy_event
 from sqlalchemy.orm import Session, sessionmaker
 
 from clients.agent_backend import FakeAgentBackendRunClient, FakeAgentBackendScenario
@@ -550,6 +551,36 @@ class TestWorkflowRunAggCases:
             pause = session.scalar(select(WorkflowPause).where(WorkflowPause.workflow_run_id == run.id))
             assert pause is not None
             assert storage.load(pause.state_object_key)
+
+    @staticmethod
+    @pytest.mark.usefixtures("_local_storage")
+    # spec: workflow-execution/a-committed-pause-remains-resumable-after-a-lost-commit-acknowledgement
+    def test_confirmed_pause_publishes_waiting_event_after_commit_error(sqlite_engine: Engine) -> None:
+        runner, workflow_repository, node_repository = make_workflow_runner(sqlite_engine, human_input=True)
+        sessions = sessionmaker(sqlite_engine)
+        entity = runner.application_generate_entity
+        config = PauseStateLayerConfig(sessions, entity.user_id)
+        committed: list[str] = []
+
+        @sqlalchemy_event.listens_for(sessions, "after_commit")
+        def lose_confirmation(session: Session) -> None:
+            for row in session.identity_map.values():
+                if isinstance(row, WorkflowPause):
+                    committed.append(row.id)
+                    raise RuntimeError("pause commit acknowledgement lost")
+
+        WorkflowRunAgg.run(runner, config, workflow_repository, node_repository)
+        events = [message.event for message in runner._queue_manager.listen()]
+
+        with Session(sqlite_engine) as session:
+            run = session.get_one(WorkflowRun, entity.workflow_execution_id)
+            pause = session.scalars(select(WorkflowPause).where(WorkflowPause.workflow_run_id == run.id)).one()
+            assert committed == [pause.id]
+            assert run.status == WorkflowExecutionStatus.PAUSED
+            assert run.finished_at is None
+            saved = WorkflowResumptionContext.loads(storage.load(pause.state_object_key).decode())
+            assert RuntimeState.from_snapshot(saved.serialized_graph_runtime_state).graph_execution.paused
+        assert isinstance(events[-1], QueueWorkflowPausedEvent)
 
     @staticmethod
     @pytest.mark.usefixtures("_local_storage")

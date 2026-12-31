@@ -556,14 +556,15 @@ def test_replacing_pause_preserves_published_blob_when_commit_reports_failure(
 
     event.listen(sqlite_session_factory.class_, "after_commit", fail_after_commit)
     try:
-        with pytest.raises(RuntimeError, match="commit result lost"):
-            repository.create_workflow_pause(run.id, "account-1", "{}", [])
+        created = repository.create_workflow_pause(run.id, "account-1", "{}", [])
     finally:
         event.remove(sqlite_session_factory.class_, "after_commit", fail_after_commit)
 
     with sqlite_session_factory() as verifier:
         persisted = verifier.scalar(select(WorkflowPause).where(WorkflowPause.workflow_run_id == run.id))
         assert persisted is not None
+        assert persisted.id == created.id
+        assert created.workflow_execution_id == run.id
         assert persisted.state_object_key != "old-state"
         published_key = persisted.state_object_key
     assert pause_storage.objects == {published_key: b"{}"}
