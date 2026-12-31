@@ -59,6 +59,42 @@ Console SHALL require a signed-in account in the owning workspace and a Console 
 - **WHEN** a signed-in editor in the owning workspace retrieves the definition and the direct public link is opened
 - **THEN** Console can still return the definition with its original expiration time, the public view reports expiry and neither surface accepts a submission
 
+### Requirement: Resolve draft variables for classic forms
+
+Previews, test submissions and delivery tests SHALL use supplied values in preference to saved draft variables without changing the saved node. A delivery test SHALL also resolve the selected email body, even for a disabled method. Variables used only by other delivery methods SHALL NOT be required.
+
+#### Scenario: Preview and test submission use current choices
+
+- **GIVEN** a select takes its options from a variable and the editor has retained an older list of choices
+- **WHEN** the editor previews the form and tests a submission
+- **THEN** the preview shows the current choices as a fixed list without the selector and preserves other fixed choices
+- **AND** only a choice in the current list is accepted and saved as a draft output
+
+#### Scenario: Empty or invalid choices do not restore old options
+
+- **WHEN** a variable-backed select has an incomplete reference, a missing value or a value other than a list of strings
+- **THEN** the preview reports an invalid input
+- **AND** an empty list is valid but offers no choices and permits no selection
+
+#### Scenario: A form preview ignores email variables
+
+- **GIVEN** an email body references an unavailable variable
+- **WHEN** the editor previews the form with all its own inputs supplied
+- **THEN** the form content and field defaults render successfully
+
+#### Scenario: A test email uses manual and saved values
+
+- **GIVEN** a select and a disabled email method reference different fields of a saved draft object
+- **WHEN** the editor tests that method and overrides some fields
+- **THEN** the test form retains the resolved choices as a fixed list without a paused run
+- **AND** the email contains the recipient’s form link and uses saved values for omitted or null email fields while preserving supplied zero and false values
+- **AND** a variable shared by the form and email resolves consistently in both
+
+#### Scenario: Missing email variables and invalid choices block delivery
+
+- **WHEN** a selected email variable has no saved or supplied value or a select receives an explicit null override
+- **THEN** the test identifies the invalid input without creating a form or sending an email
+
 ### Requirement: Authorize attachments for an active public form
 
 A permitted public recipient SHALL be able to request an upload grant that identifies the form and recipient and states its expiry. Uploads SHALL require a valid grant and an active form before accepting local content or retrieving a remote file. [File handling](../file-handling/spec.md) also governs upload validation.

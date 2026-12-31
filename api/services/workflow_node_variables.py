@@ -26,17 +26,22 @@ from graphon.runtime import VariablePool
 from graphon.variable_loader import VariableLoader, load_into_variable_pool
 
 
-def get_human_input_form_variable_mapping(node_id: str, node_data: HumanInputNodeData) -> Mapping[str, Sequence[str]]:
-    """Keep editor template paths intact alongside form-field dependency selectors."""
-    selectors = [
-        selector.value_selector
-        for selector in VariableTemplateParser(template=node_data.form_content).extract_variable_selectors()
+def get_human_input_template_variable_mapping(node_id: str, template: str) -> dict[str, Sequence[str]]:
+    """Keep full editor paths in form and email templates, excluding placeholders such as {{#url#}}."""
+    return {
+        f"{node_id}.#{'.'.join(selector.value_selector)}#": selector.value_selector
+        for selector in VariableTemplateParser(template=template).extract_variable_selectors()
         if len(selector.value_selector) >= 2
-    ]
-    selectors.extend(
-        selector for form_input in node_data.inputs for selector in form_input.extract_variable_selectors()
-    )
-    return {f"{node_id}.#{'.'.join(selector)}#": selector for selector in selectors}
+    }
+
+
+def get_human_input_form_variable_mapping(node_id: str, node_data: HumanInputNodeData) -> dict[str, Sequence[str]]:
+    """Return form content and field dependencies without requiring any delivery methods."""
+    mapping = get_human_input_template_variable_mapping(node_id, node_data.form_content)
+    for form_input in node_data.inputs:
+        for selector in form_input.extract_variable_selectors():
+            mapping[f"{node_id}.#{'.'.join(selector)}#"] = selector
+    return mapping
 
 
 def _input_mappings(
@@ -80,7 +85,6 @@ def _input_mappings(
                 )
             case BuiltinNodeTypes.HUMAN_INPUT:
                 human_input = HumanInputNodeData.model_validate(data, from_attributes=True)
-                mapping = dict(get_human_input_form_variable_mapping(node_id, human_input))
                 try:
                     methods = parse_human_input_delivery_methods(data)
                 except ValidationError as exc:
@@ -92,17 +96,10 @@ def _input_mappings(
                         error=exc,
                         loc_prefix=("delivery_methods",),
                     ) from exc
+                mapping = get_human_input_form_variable_mapping(node_id, human_input)
                 for method in methods:
                     if method.enabled and isinstance(method, EmailDeliveryMethod):
-                        mapping.update(
-                            {
-                                f"{node_id}.#{'.'.join(selector.value_selector)}#": selector.value_selector
-                                for selector in VariableTemplateParser(
-                                    template=method.config.body
-                                ).extract_variable_selectors()
-                                if len(selector.value_selector) >= 2
-                            }
-                        )
+                        mapping.update(get_human_input_template_variable_mapping(node_id, method.config.body))
                 return mapping
             case _ if data.type == KNOWLEDGE_INDEX_NODE_TYPE:
                 knowledge_index = KnowledgeIndexNodeData.model_validate(data, from_attributes=True)

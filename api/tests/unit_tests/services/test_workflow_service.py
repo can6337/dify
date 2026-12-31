@@ -2,7 +2,7 @@ import json
 import os
 import time
 import uuid
-from collections.abc import Callable, Generator, Iterator
+from collections.abc import Callable, Generator, Iterator, Mapping
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -33,11 +33,12 @@ from core.workflow.llm_environment_variable import LLMEnvironmentVariable
 from core.workflow.node_factory import DifyNodeFactory
 from core.workflow.nodes.agent_v2 import DifyAgentNode
 from core.workflow.nodes.agent_v2.session_store import WorkflowAgentWorkspaceStore
-from core.workflow.nodes.human_input.entities import HumanInputNodeData
+from core.workflow.nodes.human_input.entities import HumanInputNodeData, HumanInputSubmissionValidationError
 from core.workflow.system_variables import SystemVariableKey, get_system_text
 from enums import CloudPlan, DeploymentEdition
 from extensions.application_services.agent_retirement import retire_unowned_workflow_agents
 from extensions.ext_database import db
+from extensions.ext_mail import Mail
 from extensions.ext_redis import RedisClientWrapper
 from extensions.logstore.repositories.logstore_workflow_node_execution_repository import (
     LogstoreWorkflowNodeExecutionRepository,
@@ -63,7 +64,7 @@ from graphon.nodes.http_request import HTTP_REQUEST_CONFIG_FILTER_KEY, HttpReque
 from graphon.nodes.start.entities import StartNodeData
 from graphon.nodes.start.start_node import StartNode
 from graphon.runtime import RuntimeState, VariablePool
-from graphon.variables import ObjectSegment, SecretSegment, StringVariable
+from graphon.variables import ArrayStringSegment, ObjectSegment, SecretSegment, StringVariable
 from graphon.variables.input_entities import VariableEntityType
 from libs.datetime_utils import naive_utc_now
 from models import Account as _workflow_human_input_delivery_Account
@@ -84,7 +85,7 @@ from models.agent import (
     WorkflowAgentNodeBinding,
 )
 from models.agent_config_entities import AgentSoulConfig
-from models.human_input import HumanInputFormRecipient, RecipientType
+from models.human_input import HumanInputForm, HumanInputFormRecipient, RecipientType
 from models.model import App, AppMode
 from models.tools import BuiltinToolProvider, WorkflowToolProvider
 from models.workflow import (
@@ -3580,6 +3581,7 @@ class TestWorkflowServiceCases:
 
             assert result == []
 
+        # spec: human-input-classic-forms/a-form-preview-ignores-email-variables
         def test_form_preview_resolves_nested_inputs_without_loading_email_dependencies(
             self,
             service: WorkflowService,
@@ -3850,6 +3852,269 @@ def _make_email_method(enabled: bool = True, debug_mode: bool = False) -> EmailD
             debug_mode=debug_mode,
         ),
     )
+
+
+class TestWorkflowHumanInputSelect:
+    @pytest.fixture
+    def service(
+        self, sqlite_session: Session, sqlite_engine: _workflow_service_Engine, monkeypatch: pytest.MonkeyPatch
+    ) -> WorkflowService:
+        monkeypatch.setattr(type(db), "engine", property(lambda _: sqlite_engine))
+        return _make_service(sqlite_session)
+
+    @staticmethod
+    def _save_form(
+        session: Session,
+        selector: list[str],
+        *methods: EmailDeliveryMethod,
+        version: str = "1",
+        form_content: str = "{{#$output.decision#}} for {{#$output.region#}}",
+    ) -> Workflow:
+        data = {
+            "type": "human-input",
+            "version": version,
+            "title": "Review",
+            "form_content": form_content,
+            "inputs": [
+                {
+                    "type": "select",
+                    "output_variable_name": "decision",
+                    "option_source": {"type": "variable", "selector": selector, "value": ["old"]},
+                },
+                {
+                    "type": "select",
+                    "output_variable_name": "region",
+                    "option_source": {"type": "constant", "value": ["North", "South"]},
+                },
+            ],
+            "user_actions": [{"id": "submit", "title": "Submit"}],
+            "delivery_methods": [method.model_dump(mode="json") for method in methods],
+        }
+        draft = make_workflow(
+            tenant_id=TENANT_ID,
+            app_id=APP_ID,
+            created_by=ACCOUNT_ID,
+            graph={"nodes": [{"id": "review", "data": data}], "edges": []},
+        )
+        session.add(draft)
+        session.commit()
+        return draft
+
+    @staticmethod
+    def _save_variable(session: Session, name: str, value: ArrayStringSegment | ObjectSegment) -> None:
+        session.add(
+            WorkflowDraftVariable.new_node_variable(
+                app_id=APP_ID,
+                user_id=ACCOUNT_ID,
+                node_id="source",
+                name=name,
+                value=value,
+                node_execution_id=str(uuid4()),
+            )
+        )
+        session.commit()
+
+    # spec: human-input-classic-forms/preview-and-test-submission-use-current-choices
+    # spec: human-input-classic-forms/empty-or-invalid-choices-do-not-restore-old-options
+    def test_select_preview_uses_saved_choices_and_manual_overrides(
+        self, service: WorkflowService, sqlite_session: Session
+    ) -> None:
+        draft = self._save_form(sqlite_session, ["source", "choices"])
+
+        def preview(inputs: dict[str, object]) -> Mapping[str, Any]:
+            return service.get_human_input_form_preview(
+                app_model=_app(), account=_account(), node_id="review", inputs=inputs, session=sqlite_session
+            )
+
+        with pytest.raises(ValueError, match=r"Variable key review\.#source\.choices# not found"):
+            preview({})
+        self._save_variable(sqlite_session, "choices", ArrayStringSegment(value=["A", "B"]))
+        preview_cases: list[tuple[dict[str, object], list[str]]] = [
+            ({}, ["A", "B"]),
+            ({"#source.choices#": ["C"]}, ["C"]),
+            ({"#source.choices#": []}, []),
+        ]
+        for inputs, expected in preview_cases:
+            result = preview(inputs)
+            decision, region = result["inputs"]
+            assert decision["option_source"] == {"type": "constant", "selector": [], "value": expected}
+            assert region["option_source"]["value"] == ["North", "South"]
+            assert result["resolved_default_values"] == {}
+
+        for invalid in [None, "A", [1, 2], ["A", 1]]:
+            with pytest.raises(ValueError, match="array of strings"):
+                preview({"#source.choices#": invalid})
+        sqlite_session.refresh(draft)
+        assert draft.graph_dict["nodes"][0]["data"]["inputs"][0]["option_source"]["type"] == "variable"
+
+    # spec: human-input-classic-forms/empty-or-invalid-choices-do-not-restore-old-options
+    def test_incomplete_select_selector_is_invalid_input(
+        self, service: WorkflowService, sqlite_session: Session
+    ) -> None:
+        incomplete_selectors: list[list[str]] = [[], ["source"]]
+        for selector in incomplete_selectors:
+            draft = self._save_form(sqlite_session, selector)
+            with pytest.raises(ValueError, match="selector"):
+                service.get_human_input_form_preview(
+                    app_model=_app(), account=_account(), node_id="review", session=sqlite_session
+                )
+            sqlite_session.delete(draft)
+            sqlite_session.commit()
+
+    def test_v2_preview_keeps_variable_source(self, service: WorkflowService, sqlite_session: Session) -> None:
+        selector = ["source", "choices"]
+        self._save_form(sqlite_session, selector, version="2")
+        result = service.get_human_input_form_preview(
+            app_model=_app(),
+            account=_account(),
+            node_id="review",
+            inputs={"#source.choices#": ["A"]},
+            session=sqlite_session,
+        )
+        assert result["inputs"][0]["option_source"] == {"type": "variable", "selector": selector, "value": ["old"]}
+
+    # spec: human-input-classic-forms/preview-and-test-submission-use-current-choices
+    # spec: human-input-classic-forms/empty-or-invalid-choices-do-not-restore-old-options
+    def test_select_submission_only_saves_a_current_choice(
+        self, service: WorkflowService, sqlite_session: Session
+    ) -> None:
+        self._save_form(sqlite_session, ["source", "choices"])
+
+        def submit(choices: list[str], decision: str) -> Mapping[str, Any]:
+            return service.submit_human_input_form_preview(
+                app_model=_app(),
+                account=_account(),
+                node_id="review",
+                inputs={"#source.choices#": choices},
+                form_inputs={"decision": decision, "region": "North"},
+                action="submit",
+                session=sqlite_session,
+            )
+
+        option_sets: list[list[str]] = [["A", "B"], []]
+        for options in option_sets:
+            with pytest.raises(HumanInputSubmissionValidationError, match="decision"):
+                submit(options, "old")
+        assert sqlite_session.scalar(select(WorkflowDraftVariable)) is None
+
+        result = submit(["A", "B"], "B")
+        assert result["__rendered_content"] == "B for North"
+        decision = sqlite_session.scalars(select(WorkflowDraftVariable).filter_by(name="decision")).one()
+        assert decision.get_value(session=sqlite_session).value == "B"
+
+    @pytest.fixture
+    def sent_html(self, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+        apply_config_overrides(
+            monkeypatch, DEPLOYMENT_EDITION=DeploymentEdition.COMMUNITY, APP_WEB_URL="https://app.test"
+        )
+        sent_html: list[str] = []
+
+        class Outbox:
+            def send(self, message: dict[str, str], /) -> None:
+                sent_html.append(message["html"])
+
+        mail = Mail(client=Outbox(), default_send_from="noreply@example.com")
+        monkeypatch.setattr("services.human_input_delivery_test_service.mail", mail)
+        return sent_html
+
+    @pytest.fixture
+    def deliver(
+        self, service: WorkflowService, sqlite_session: Session
+    ) -> Callable[[EmailDeliveryMethod, Mapping[str, Any]], None]:
+        def deliver(method: EmailDeliveryMethod, inputs: Mapping[str, Any]) -> None:
+            service.test_human_input_delivery(
+                app_model=_app(),
+                account=_account(),
+                node_id="review",
+                delivery_method_id=str(method.id),
+                inputs=inputs,
+                session=sqlite_session,
+            )
+
+        return deliver
+
+    # spec: human-input-classic-forms/a-test-email-uses-manual-and-saved-values
+    # spec: human-input-classic-forms/missing-email-variables-and-invalid-choices-block-delivery
+    def test_delivery_handles_null_inputs_shared_by_form_and_email(
+        self,
+        sqlite_session: Session,
+        deliver: Callable[[EmailDeliveryMethod, Mapping[str, Any]], None],
+        sent_html: list[str],
+    ) -> None:
+        method = _make_email_method()
+        method.config.body = "Email {{#source.report.name#}} {{#source.report.choices#}}"
+        self._save_form(
+            sqlite_session, ["source", "report", "choices"], method, form_content="Form {{#source.report.name#}}"
+        )
+        inputs = {"review.#source.report.name#": None, "#source.report.choices#": ["C"]}
+        with pytest.raises(ValueError, match=r"source\.report\.name"):
+            deliver(method, inputs)
+
+        self._save_variable(sqlite_session, "report", ObjectSegment(value={"name": "Budget", "choices": ["A"]}))
+        with pytest.raises(ValueError, match="array of strings"):
+            deliver(method, {"#source.report.choices#": None})
+        assert sqlite_session.scalar(select(HumanInputForm)) is None
+        assert sent_html == []
+
+        deliver(method, inputs)
+        form = sqlite_session.scalars(select(HumanInputForm)).one()
+        assert form.rendered_content == "Form Budget"
+        assert json.loads(form.form_definition)["inputs"][0]["option_source"]["value"] == ["C"]
+        assert sent_html == ['<p>Email Budget ["C"]</p>']
+
+    # spec: human-input-classic-forms/a-test-email-uses-manual-and-saved-values
+    # spec: human-input-classic-forms/missing-email-variables-and-invalid-choices-block-delivery
+    def test_delivery_resolves_only_the_selected_email_and_stores_its_choices(
+        self,
+        sqlite_session: Session,
+        deliver: Callable[[EmailDeliveryMethod, Mapping[str, Any]], None],
+        sent_html: list[str],
+    ) -> None:
+        selected = _make_email_method(enabled=False)
+        selected.config.body = (
+            "Review {{#source.report.name#}} {{#source.report.score#}} {{#source.report.active#}} {{#url#}}"
+        )
+        other = _make_email_method()
+        other.config.body = "{{#missing.value#}}"
+        self._save_form(sqlite_session, ["source", "report", "choices"], other, selected)
+        self._save_variable(
+            sqlite_session,
+            "report",
+            ObjectSegment(value={"name": "Budget", "choices": ["A", "B"], "score": 10, "active": True}),
+        )
+
+        for key in ["#source.report.choices#", "review.#source.report.choices#"]:
+            with pytest.raises(ValueError, match="array of strings"):
+                deliver(selected, {key: None})
+        missing_inputs: list[dict[str, object]] = [{}, {"#missing.value#": None}]
+        for inputs in missing_inputs:
+            with pytest.raises(ValueError, match=r"missing\.value"):
+                deliver(other, inputs)
+        assert sqlite_session.scalar(select(HumanInputForm)) is None
+        assert sent_html == []
+
+        overrides = {
+            "#source.report.choices#": ["C"],
+            "#source.report.name#": None,
+            "#source.report.score#": 0,
+            "#source.report.active#": False,
+        }
+        created_ids: list[str] = []
+        for inputs, expected, choices in [
+            ({"review.#source.report.name#": "Revised"}, "Revised 10 True", ["A", "B"]),
+            (overrides, "Budget 0 False", ["C"]),
+        ]:
+            deliver(selected, inputs)
+            form = sqlite_session.scalars(select(HumanInputForm).where(HumanInputForm.id.not_in(created_ids))).one()
+            created_ids.append(form.id)
+            assert form.workflow_run_id is None
+            source = json.loads(form.form_definition)["inputs"][0]["option_source"]
+            assert source == {"type": "constant", "selector": [], "value": choices}
+            token = sqlite_session.scalars(
+                select(HumanInputFormRecipient.access_token).filter_by(form_id=form.id)
+            ).one()
+            assert sent_html == [f"<p>Review {expected} https://app.test/form/{token}</p>"]
+            sent_html.clear()
 
 
 class TestWorkflowHumanInputDeliveryCases:

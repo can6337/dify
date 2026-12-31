@@ -23,9 +23,11 @@ from core.plugin.impl.model_runtime_factory import create_plugin_model_assembly,
 from core.repositories.human_input_repository import FormCreateParams, HumanInputFormRepositoryImpl
 from core.workflow.human_input_adapter import (
     DeliveryChannelConfig,
+    EmailDeliveryMethod,
     adapt_human_input_node_data_for_graph,
     parse_human_input_delivery_methods,
 )
+from core.workflow.human_input_policy import resolve_variable_select_input_options
 from core.workflow.llm_environment_variable import (
     LLMEnvironmentVariable,
     parse_llm_model_selector,
@@ -97,7 +99,7 @@ from graphon.nodes.llm.entities import ModelConfig
 from graphon.nodes.start.entities import StartNodeData
 from graphon.runtime import VariablePool
 from graphon.variable_loader import load_into_variable_pool
-from graphon.variables import SecretSegment, VariableBase
+from graphon.variables import ArrayAnySegment, ArrayStringSegment, SecretSegment, VariableBase
 from graphon.variables.input_entities import VariableEntityType
 from graphon.variables.variables import Variable
 from libs.datetime_utils import naive_utc_now, to_utc_timestamp
@@ -158,7 +160,10 @@ from services.workflow.tool_credentials import (
 )
 from services.workflow.tree_depth import validate_workflow_tree_depth
 from services.workflow.workflow_converter import WorkflowConverter
-from services.workflow_node_variables import get_human_input_form_variable_mapping
+from services.workflow_node_variables import (
+    get_human_input_form_variable_mapping,
+    get_human_input_template_variable_mapping,
+)
 from services.workflow_run_agg import WorkflowRunAgg
 from services.workflow_version_number_service import allocate_version_number
 
@@ -174,6 +179,34 @@ from .workflow_restore import apply_published_workflow_snapshot_to_draft
 
 if TYPE_CHECKING:
     from services.knowledge.retrieval.retrieval import KnowledgeRetriever
+
+
+@dataclass(frozen=True)
+class _DebugSelectVariablePool:
+    """Read classic select options without changing the pool used for rendering."""
+
+    pool: VariablePool
+    node_id: str
+    overrides: Mapping[str, Any]
+
+    def get(self, selector: Sequence[str], /) -> ArrayStringSegment:
+        """Require a string list, treating an explicit null as invalid even if a sibling loaded the saved object."""
+        path = ".".join(selector)
+        local_key = f"#{path}#"
+        key = f"{self.node_id}.{local_key}"
+        input_key = key if key in self.overrides else local_key
+        explicit_null = input_key in self.overrides and self.overrides[input_key] is None
+        options = None if explicit_null else self.pool.get(selector)
+        # A manual JSON [] has no elements from which to infer the string type.
+        if isinstance(options, ArrayAnySegment) and not options.value:
+            return ArrayStringSegment(value=[])
+        if not isinstance(options, ArrayStringSegment):
+            raise ValueError(f"Select options from '{path}' must be an array of strings.")
+        return options
+
+    def get_by_prefix(self, prefix: str, /) -> Mapping[str, object]:
+        """Preserve the pool's read-only view of all variables for a node."""
+        return self.pool.get_by_prefix(prefix)
 
 
 @dataclass(frozen=True)
@@ -1765,6 +1798,19 @@ class WorkflowService:
 
         return workflow_node_execution
 
+    def _get_draft_human_input_node(
+        self, app_model: App, node_id: str, session: Session
+    ) -> tuple[Workflow, NodeConfigDict, HumanInputNodeData]:
+        """Return a validated draft node or raise ValueError for an uninitialized draft or wrong node type."""
+        draft = self.get_draft_workflow(app_model=app_model, session=session)
+        if not draft:
+            raise ValueError("Workflow not initialized")
+        config = draft.get_node_config_by_id(node_id)
+        if Workflow.get_node_type_from_node_config(config) != BuiltinNodeTypes.HUMAN_INPUT:
+            raise ValueError("Node type must be human-input.")
+        data = HumanInputNodeData.model_validate(adapt_human_input_node_data_for_graph(config["data"]))
+        return draft, config, data
+
     def get_human_input_form_preview(
         self,
         *,
@@ -1781,40 +1827,25 @@ class WorkflowService:
             app_model: Target application model.
             account: Current account.
             node_id: Human input node ID.
-            inputs: Values used to fill missing upstream variables referenced in form_content.
+            inputs: Overrides for draft variables used in the form, including classic select options.
         """
-        draft_workflow = self.get_draft_workflow(app_model=app_model, session=session)
-        if not draft_workflow:
-            raise ValueError("Workflow not initialized")
-
-        node_config = draft_workflow.get_node_config_by_id(node_id)
-        node_type = Workflow.get_node_type_from_node_config(node_config)
-        if node_type != BuiltinNodeTypes.HUMAN_INPUT:
-            raise ValueError("Node type must be human-input.")
-
-        # inputs: values used to fill missing upstream variables referenced in form_content.
-        variable_pool = self._build_human_input_variable_pool(
+        draft_workflow, _, node_data = self._get_draft_human_input_node(app_model, node_id, session)
+        node = self._build_human_input_node_for_debugging(
             app_model=app_model,
             workflow=draft_workflow,
-            node_config=node_config,
+            node_id=node_id,
+            node_data=node_data,
             manual_inputs=inputs or {},
             user_id=account.id,
-        )
-        node = self._build_human_input_node_for_debugging(
-            workflow=draft_workflow,
-            account=account,
-            node_config=node_config,
-            variable_pool=variable_pool,
         )
 
         rendered_content = node.render_form_content_before_submission()
         resolved_default_values = node.resolve_default_values()
-        node_data = node.node_data
         human_input_required = HumanInputRequired(
             form_id=node_id,
             form_content=rendered_content,
-            inputs=node_data.inputs,
-            actions=node_data.user_actions,
+            inputs=node.node_data.inputs,
+            actions=node.node_data.user_actions,
             node_id=node_id,
             node_title=node.title,
             resolved_default_values=resolved_default_values,
@@ -1840,32 +1871,17 @@ class WorkflowService:
             account: Current account.
             node_id: Human input node ID.
             form_inputs: Values the user provides for the form's own fields.
-            inputs: Values used to fill missing upstream variables referenced in form_content.
+            inputs: Overrides for draft variables used in the form, including classic select options.
             action: Selected action ID.
         """
-        draft_workflow = self.get_draft_workflow(app_model=app_model, session=session)
-        if not draft_workflow:
-            raise ValueError("Workflow not initialized")
-
-        node_config = draft_workflow.get_node_config_by_id(node_id)
-        node_type = Workflow.get_node_type_from_node_config(node_config)
-        if node_type != BuiltinNodeTypes.HUMAN_INPUT:
-            raise ValueError("Node type must be human-input.")
-
-        # inputs: values used to fill missing upstream variables referenced in form_content.
-        # form_inputs: values the user provides for the form's own fields.
-        variable_pool = self._build_human_input_variable_pool(
+        draft_workflow, node_config, node_data = self._get_draft_human_input_node(app_model, node_id, session)
+        node = self._build_human_input_node_for_debugging(
             app_model=app_model,
             workflow=draft_workflow,
-            node_config=node_config,
+            node_id=node_id,
+            node_data=node_data,
             manual_inputs=inputs or {},
             user_id=account.id,
-        )
-        node = self._build_human_input_node_for_debugging(
-            workflow=draft_workflow,
-            account=account,
-            node_config=node_config,
-            variable_pool=variable_pool,
         )
         node_data = node.node_data
 
@@ -1922,19 +1938,12 @@ class WorkflowService:
         inputs: Mapping[str, Any] | None = None,
         session: Session,
     ) -> None:
-        draft_workflow = self.get_draft_workflow(app_model=app_model, session=session)
-        if not draft_workflow:
-            raise ValueError("Workflow not initialized")
+        """Create a standalone form for a configured draft method, then dispatch the test.
 
-        node_config = draft_workflow.get_node_config_by_id(node_id)
-        node_type = Workflow.get_node_type_from_node_config(node_config)
-        if node_type != BuiltinNodeTypes.HUMAN_INPUT:
-            raise ValueError("Node type must be human-input.")
-
-        node_data = HumanInputNodeData.model_validate(
-            adapt_human_input_node_data_for_graph(node_config["data"]),
-            from_attributes=True,
-        )
+        Missing email variables and invalid classic choices raise ValueError before form creation.
+        The form retains its choices without a paused workflow.
+        """
+        draft_workflow, _, node_data = self._get_draft_human_input_node(app_model, node_id, session)
         delivery_method = self._resolve_human_input_delivery_method(
             node_data=node_data,
             delivery_method_id=delivery_method_id,
@@ -1947,25 +1956,21 @@ class WorkflowService:
             actor_id=account.id,
         )
 
-        variable_pool = self._build_human_input_variable_pool(
+        node = self._build_human_input_node_for_debugging(
             app_model=app_model,
             workflow=draft_workflow,
-            node_config=node_config,
+            node_id=node_id,
+            node_data=node_data,
             manual_inputs=inputs or {},
             user_id=account.id,
-        )
-        node = self._build_human_input_node_for_debugging(
-            workflow=draft_workflow,
-            account=account,
-            node_config=node_config,
-            variable_pool=variable_pool,
+            delivery_method=delivery_method,
         )
         rendered_content = node.render_form_content_before_submission()
         resolved_default_values = node.resolve_default_values()
         form_id, recipients = self._create_human_input_delivery_test_form(
             app_model=app_model,
             node_id=node_id,
-            node_data=node_data,
+            node_data=node.node_data,
             delivery_method=delivery_method,
             rendered_content=rendered_content,
             resolved_default_values=resolved_default_values,
@@ -1979,7 +1984,7 @@ class WorkflowService:
             rendered_content=rendered_content,
             template_vars={"form_id": form_id},
             recipients=recipients,
-            variable_pool=variable_pool,
+            variable_pool=node.variable_pool,
         )
         try:
             test_service.send_test(context=context, method=delivery_method)
@@ -2050,29 +2055,57 @@ class WorkflowService:
     def _build_human_input_node_for_debugging(
         self,
         *,
+        app_model: App,
         workflow: Workflow,
-        account: Account,
-        node_config: NodeConfigDict,
-        variable_pool: VariablePool,
+        node_id: str,
+        node_data: HumanInputNodeData,
+        manual_inputs: Mapping[str, Any],
+        user_id: str,
+        delivery_method: DeliveryChannelConfig | None = None,
     ) -> _DebugHumanInputNode:
-        _ = workflow, account
-        node_data = HumanInputNodeData.model_validate(adapt_human_input_node_data_for_graph(node_config["data"]))
-        return HumanInputNode(
-            node_id=node_config["id"],
-            title=node_data.title,
-            node_data=node_data,
-            variable_pool=variable_pool,
+        """Resolve draft form variables and, for delivery tests, only the selected email body.
+
+        Invalid classic choices fail before validation or delivery. The saved graph is unchanged.
+        """
+        mapping = get_human_input_form_variable_mapping(node_id, node_data)
+        overrides = dict(manual_inputs)
+        if node_data.version == "1":
+            if any(len(selector) < 2 for selector in mapping.values()):
+                raise ValueError("The select options selector must include a node ID and a variable name.")
+            if isinstance(delivery_method, EmailDeliveryMethod):
+                email = get_human_input_template_variable_mapping(node_id, delivery_method.config.body)
+                # A null email input still needs a draft value, even when the form also reads it.
+                for key in email:
+                    local_key = key.partition(".")[2]
+                    if overrides.get(key, overrides.get(local_key)) is None:
+                        overrides.pop(key, None)
+                        overrides.pop(local_key, None)
+                mapping.update(email)
+
+        variable_pool = self._build_human_input_variable_pool(
+            app_model=app_model,
+            workflow=workflow,
+            variable_mapping=mapping,
+            manual_inputs=overrides,
+            user_id=user_id,
         )
+        if node_data.version == "1":
+            inputs = resolve_variable_select_input_options(
+                node_data.inputs, variable_pool=_DebugSelectVariablePool(variable_pool, node_id, manual_inputs)
+            )
+            node_data = node_data.model_copy(update={"inputs": inputs})
+        return HumanInputNode(node_id=node_id, title=node_data.title, node_data=node_data, variable_pool=variable_pool)
 
     def _build_human_input_variable_pool(
         self,
         *,
         app_model: App,
         workflow: Workflow,
-        node_config: NodeConfigDict,
+        variable_mapping: Mapping[str, Sequence[str]],
         manual_inputs: Mapping[str, Any],
         user_id: str,
     ) -> VariablePool:
+        """Load mapped draft variables and apply overrides, raising ValueError for missing inputs."""
         with Session(bind=db.engine, expire_on_commit=False) as session, session.begin():
             draft_var_srv = WorkflowDraftVariableService(session)
             draft_var_srv.prefill_conversation_variable_default_values(workflow, user_id=user_id)
@@ -2092,21 +2125,15 @@ class WorkflowService:
             tenant_id=app_model.tenant_id,
             user_id=user_id,
         )
-        human_input_node_data = HumanInputNodeData.model_validate(
-            adapt_human_input_node_data_for_graph(node_config["data"])
-        )
-        variable_mapping = get_human_input_form_variable_mapping(node_config["id"], human_input_node_data)
-        normalized_user_inputs: dict[str, Any] = dict(manual_inputs)
-
         load_into_variable_pool(
             variable_loader=variable_loader,
             variable_pool=variable_pool,
             variable_mapping=variable_mapping,
-            user_inputs=normalized_user_inputs,
+            user_inputs=manual_inputs,
         )
         WorkflowEntry.mapping_user_inputs_to_variable_pool(
             variable_mapping=variable_mapping,
-            user_inputs=normalized_user_inputs,
+            user_inputs=manual_inputs,
             variable_pool=variable_pool,
             tenant_id=app_model.tenant_id,
         )
