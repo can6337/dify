@@ -79,6 +79,7 @@ from repositories.sqlalchemy_api_workflow_node_execution_repository import (
 )
 from services import workflow_persistence as persistence_mod
 from services.file_adapters import build_file_service
+from services.workflow_node_execution_trace_service import assemble_workflow_node_execution_traces
 from services.workflow_persistence import PersistenceWorkflowInfo, WorkflowPersistenceLayer
 from tests.helpers.unit.config_override import apply_config_overrides
 from tests.helpers.unit.services.tracing_ports import NoTracingPolicies, RecordingTracingHooks, kernel_trace_scopes
@@ -539,6 +540,7 @@ class TestPersistenceLayerCases:
             assert rows["older-exec"].status == "succeeded"
             assert rows["older-exec"].workflow_id == source_workflow_id
 
+    # spec: workflow-runs-and-retention/successful-retries-keep-errors-on-earlier-attempts
     @staticmethod
     @pytest.mark.parametrize("source", [False, True])
     @pytest.mark.parametrize("outcome", ["succeeded", "failed", "aborted", "paused"])
@@ -640,7 +642,8 @@ class TestPersistenceLayerCases:
             assert len(commits) == 1
 
         with sqlite_session_factory() as session:
-            row = session.scalars(select(WorkflowNodeExecutionModel)).one()
+            query = WorkflowNodeExecutionModel.preload_offload_data(select(WorkflowNodeExecutionModel))
+            row = session.scalars(query).one()
             assert row.index == 1
             assert row.created_at == started_at
             assert row.workflow_id == workflow_id
@@ -648,8 +651,17 @@ class TestPersistenceLayerCases:
             if outcome == "succeeded":
                 assert row.status == "succeeded"
                 assert row.outputs_dict == {"ok": True}
+                repository = DifyAPISQLAlchemyWorkflowNodeExecutionRepository(sqlite_session_factory)
+                traces = assemble_workflow_node_execution_traces([row], repository, session=session)
+                assert [(trace.status, trace.error) for trace in traces] == [
+                    ("retry", "attempt-1"),
+                    ("retry", "attempt-2"),
+                    ("succeeded", None),
+                ]
+                assert row.error is None
             elif outcome == "paused":
                 assert row.status == "retry"
+                assert row.error == "attempt-2"
                 assert row.finished_at is None
             else:
                 assert row.status == "failed"
@@ -1072,7 +1084,10 @@ class TestPersistenceLayerCases:
             )
 
             saved_execution = node_repo.saved_exec_data[-1]
+            assert isinstance(saved_execution, WorkflowNodeExecution)
             assert saved_execution.status == WorkflowNodeExecutionStatus.SUCCEEDED
+            assert saved_execution.error is None
+            assert saved_execution.process_data is not None
             assert saved_execution.process_data["request"] == "successful-attempt"
             retry_history = saved_execution.process_data["__dify_retry_history"]
             assert [attempt["retry_index"] for attempt in retry_history] == [1, 2]
@@ -1133,13 +1148,25 @@ class TestPersistenceLayerCases:
             assert attempt["finished_at"] == expected
 
         @pytest.mark.parametrize(
-            ("event_type", "expected_status"),
+            ("event_type", "expected_status", "event_error", "result_error", "expected_error"),
             [
-                (NodeRunFailedEvent, WorkflowNodeExecutionStatus.FAILED),
-                (NodeRunExceptionEvent, WorkflowNodeExecutionStatus.EXCEPTION),
+                (NodeRunFailedEvent, WorkflowNodeExecutionStatus.FAILED, "failure", "failure", "failure"),
+                (NodeRunExceptionEvent, WorkflowNodeExecutionStatus.EXCEPTION, "handled", "", "handled"),
+                (NodeRunExceptionEvent, WorkflowNodeExecutionStatus.EXCEPTION, "handled", "other", "handled"),
+                (NodeRunFailedEvent, WorkflowNodeExecutionStatus.FAILED, "", "result error", "result error"),
+                (NodeRunFailedEvent, WorkflowNodeExecutionStatus.FAILED, "", "", "Unknown error"),
+                (NodeRunExceptionEvent, WorkflowNodeExecutionStatus.EXCEPTION, "", "", "Unknown error"),
             ],
         )
-        def test_retry_history_is_preserved_after_terminal_error(self, event_type, expected_status):
+        # spec: workflow-runs-and-retention/final-failure-traces-use-errors-from-the-last-attempt
+        def test_retry_history_is_preserved_after_terminal_error(
+            self,
+            event_type: type[NodeRunFailedEvent | NodeRunExceptionEvent],
+            expected_status: WorkflowNodeExecutionStatus,
+            event_error: str,
+            result_error: str,
+            expected_error: str,
+        ) -> None:
             layer, _, node_repo, _ = _make_layer(node_run_indices={"exec": 1})
             layer.on_event(GraphRunStartedEvent())
             started_at = _naive_utc_now()
@@ -1170,18 +1197,24 @@ class TestPersistenceLayerCases:
                 node_id="node",
                 node_type=BuiltinNodeTypes.LLM,
                 start_at=started_at,
-                error="terminal failure",
-                node_run_result=NodeRunResult(process_data={"terminal": True}),
+                error=event_error,
+                node_run_result=NodeRunResult(
+                    status=expected_status, error=result_error, process_data={"terminal": True}
+                ),
             )
             node_repo.saved.clear()
             layer.on_event(terminal_event)
 
             saved_execution = node_repo.saved[-1]
+            assert isinstance(saved_execution, WorkflowNodeExecution)
             assert saved_execution.status == expected_status
-            assert saved_execution.error == "terminal failure"
+            assert saved_execution.error == expected_error
             assert saved_execution.finished_at is not None
+            assert saved_execution.process_data is not None
             assert saved_execution.process_data["terminal"] is True
-            assert saved_execution.process_data["__dify_retry_history"][0]["retry_index"] == 1
+            retry_attempt = saved_execution.process_data[RETRY_HISTORY_PROCESS_DATA_KEY][0]
+            assert retry_attempt["retry_index"] == 1
+            assert retry_attempt["error"] == "retry failed"
 
         def test_handle_node_pause_requested_skips_outputs(self):
             layer, _, _, _ = _make_layer(node_run_indices={"exec": 1})

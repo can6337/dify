@@ -58,6 +58,18 @@ Every secret environment variable value in workflow or node inputs, process data
 - **WHEN** an earlier start, retry, or pause for that same execution arrives late, including after the workflow stops
 - **THEN** the trace SHALL retain its final status, outputs, error, and completion time
 
+#### Scenario: Successful retries keep errors on earlier attempts
+
+- **GIVEN** a node in the root workflow or a nested Workflow Tool fails twice and then succeeds
+- **WHEN** a member inspects the node's saved traces
+- **THEN** each retry trace shows its own error in attempt order and the final `succeeded` trace has no error
+
+#### Scenario: Final failure traces use errors from the last attempt
+
+- **GIVEN** a node retries after an error and its last attempt fails or ends in a handled exception
+- **WHEN** a member inspects the node's saved traces
+- **THEN** the earlier error stays on the retry trace and the final `failed` or `exception` trace shows the last attempt's error, using `Unknown error` when that attempt has no message
+
 ### Requirement: Compute timezone-aligned daily workflow statistics for published app runs
 
 Workflow Statistics SHALL report daily run count, distinct callers, total tokens, and (for Workflow apps only) average interactions per caller, counting published app runs while excluding draft debugging runs. Start and end timestamps SHALL be interpreted in the authenticated Console user's profile timezone (rejecting invalid or reversed ranges), applied with an inclusive start and exclusive end, and grouped by calendar date in that timezone while omitting zero-run days.

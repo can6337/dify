@@ -532,14 +532,22 @@ class WorkflowPersistenceLayer(Layer):
         update_outputs: bool = True,
         finished_at: datetime | None = None,
     ) -> None:
+        """Save the latest result for an existing node execution, preserving its retry history.
+
+        Success clears the previous attempt's error. Failures and handled exceptions
+        use only the final attempt's message. Pauses leave the error unchanged.
+        Persistence failures propagate.
+        """
         node_result = recover_agent_input_text_truncations(node_result)
         actual_finished_at = finished_at or naive_utc_now()
         domain_execution.status = status
         domain_execution.finished_at = actual_finished_at
         domain_execution.elapsed_time = max((actual_finished_at - domain_execution.created_at).total_seconds(), 0.0)
 
-        if error:
-            domain_execution.error = error
+        if status == WorkflowNodeExecutionStatus.SUCCEEDED:
+            domain_execution.error = None
+        elif status in (WorkflowNodeExecutionStatus.FAILED, WorkflowNodeExecutionStatus.EXCEPTION):
+            domain_execution.error = error or node_result.error or "Unknown error"
 
         if update_outputs:
             projected_outputs = project_node_outputs_for_workflow_run(
