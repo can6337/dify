@@ -15,9 +15,9 @@ from sqlalchemy.orm import Session, sessionmaker
 
 import tasks.document_indexing_sync_task as task_module
 from core.db import session_factory as session_factory_module
-from core.rag.index_processor.constant.index_type import IndexStructureType
-from models.dataset import Dataset, Document, DocumentSegment
-from models.enums import DataSourceType, DocumentCreatedFrom, IndexingStatus, SegmentStatus
+from core.rag.index_processor.constant.index_type import IndexStructureType, IndexTechniqueType
+from models.dataset import ChildChunk, Dataset, Document, DocumentSegment
+from models.enums import DataSourceType, DocumentCreatedFrom, IndexingStatus, SegmentStatus, SegmentType
 from repositories.knowledge.document_repository import SQLAlchemyDocumentRepository
 from services.knowledge.entities.resource_scope import DatasetRef
 from services.knowledge.indexing.locks import KnowledgeIndexingLeaseLostError
@@ -58,13 +58,6 @@ class _IndexingLockStub:
         return nullcontext(self.lease)
 
 
-pytestmark = pytest.mark.parametrize(
-    "sqlite_session",
-    [(Dataset, Document, DocumentSegment)],
-    indirect=True,
-)
-
-
 @pytest.fixture
 def dataset_id() -> str:
     return str(uuid.uuid4())
@@ -95,23 +88,17 @@ def dataset(sqlite_session: Session, dataset_id: str, tenant_id: str) -> Dataset
     return dataset
 
 
-@pytest.fixture
-def document(
-    sqlite_session: Session,
-    dataset: Dataset,
-    document_id: str,
-    tenant_id: str,
-) -> Document:
-    document = Document(
+def _make_notion_document(dataset: Dataset, *, document_id: str, page_id: str, position: int) -> Document:
+    return Document(
         id=document_id,
-        tenant_id=tenant_id,
+        tenant_id=dataset.tenant_id,
         dataset_id=dataset.id,
-        position=1,
+        position=position,
         data_source_type=DataSourceType.NOTION_IMPORT,
         data_source_info=json.dumps(
             {
                 "notion_workspace_id": "workspace-id",
-                "notion_page_id": "page-id",
+                "notion_page_id": page_id,
                 "type": "page",
                 "last_edited_time": "2024-01-01T00:00:00Z",
                 "credential_id": "credential-id",
@@ -125,12 +112,17 @@ def document(
         completed_at=datetime(2024, 1, 1),
         doc_form=IndexStructureType.PARAGRAPH_INDEX,
     )
+
+
+@pytest.fixture
+def document(sqlite_session: Session, dataset: Dataset, document_id: str) -> Document:
+    document = _make_notion_document(dataset, document_id=document_id, page_id="page-id", position=1)
     sqlite_session.add(document)
     sqlite_session.commit()
     repository = SQLAlchemyDocumentRepository(
         session_factory=sessionmaker(bind=sqlite_session.get_bind(), expire_on_commit=False)
     )
-    repository.sync_notion(DatasetRef(tenant_id, dataset.id).document(document_id))
+    repository.sync_notion(DatasetRef(dataset.tenant_id, dataset.id).document(document_id))
     sqlite_session.expire_all()
     return sqlite_session.get_one(Document, document_id)
 
@@ -288,6 +280,54 @@ def test_unchanged_partial_first_import_cleans_known_nodes_before_reindexing(
     assert indexing_service.run.call_args.args == ([expected_ref],)
     assert set(indexing_service.run.call_args.kwargs["owned_leases"]) == {document.id}
     assert sqlite_session.scalars(select(DocumentSegment).where(DocumentSegment.document_id == document.id)).all() == []
+
+
+# spec: classic-knowledge-sources/syncing-a-page-without-indexed-chunks-preserves-other-documents
+@pytest.mark.usefixtures("datasource_provider")
+def test_changed_page_without_segments_preserves_sibling_index(
+    notion_extractor: dict[str, MagicMock],
+    dataset: Dataset,
+    document: Document,
+    sqlite_session: Session,
+) -> None:
+    notion_extractor["instance"].get_notion_last_edited_time.return_value = "2024-02-01T00:00:00Z"
+    dataset.indexing_technique = IndexTechniqueType.HIGH_QUALITY
+    document.doc_form = IndexStructureType.PARENT_CHILD_INDEX
+    sibling = _make_notion_document(dataset, document_id=str(uuid.uuid4()), page_id="other-page", position=2)
+    sibling.doc_form = IndexStructureType.PARENT_CHILD_INDEX
+    sqlite_session.add(sibling)
+    parent = _persist_existing_segment(sqlite_session, sibling)
+    child = ChildChunk(
+        tenant_id=sibling.tenant_id,
+        dataset_id=dataset.id,
+        document_id=sibling.id,
+        segment_id=parent.id,
+        position=1,
+        content="manually edited content",
+        word_count=3,
+        created_by=sibling.created_by,
+        index_node_id="sibling-child",
+        type=SegmentType.CUSTOMIZED,
+    )
+    sqlite_session.add(child)
+    sqlite_session.commit()
+    child_id = child.id
+    ref = DatasetRef(dataset.tenant_id, dataset.id).document(document.id)
+
+    with (
+        patch("core.rag.index_processor.processor.parent_child_index_processor.Vector") as vector,
+        patch("tasks.document_indexing_sync_task.build_document_indexing_service") as builder,
+    ):
+        document_indexing_sync_task(dataset.id, document.id)
+
+    sqlite_session.expire_all()
+    assert sqlite_session.get_one(ChildChunk, child_id).content == "manually edited content"
+    assert parent.index_node_id == "published-node"
+    assert sibling.indexing_status == IndexingStatus.COMPLETED
+    vector.assert_not_called()
+    assert document.indexing_status == IndexingStatus.PARSING
+    builder.return_value.run.assert_called_once()
+    assert builder.return_value.run.call_args.args == ([ref],)
 
 
 def test_missing_credential_id_is_forwarded_as_none(
@@ -599,6 +639,8 @@ def test_interrupted_document_resumes_under_the_owned_lease(
     runner: str,
 ) -> None:
     document.indexing_status = status
+    if status == IndexingStatus.CLEANING:
+        _persist_existing_segment(sqlite_session, document).index_node_id = None
     sqlite_session.commit()
 
     with (
@@ -615,10 +657,9 @@ def test_interrupted_document_resumes_under_the_owned_lease(
         resumed = builder.return_value.run_in_splitting_status
     resumed.assert_called_once()
     assert resumed.call_args.kwargs.get("owned_lease") or resumed.call_args.kwargs.get("owned_leases")
+    processor_factory.assert_not_called()
     if status == IndexingStatus.CLEANING:
-        processor_factory.return_value.init_index_processor.return_value.clean.assert_called_once()
-    else:
-        processor_factory.assert_not_called()
+        assert sqlite_session.scalar(select(DocumentSegment).where(DocumentSegment.document_id == document_id)) is None
 
     datasource_provider.get_stored_notion_access_token.assert_not_called()
     notion_extractor["class"].assert_not_called()

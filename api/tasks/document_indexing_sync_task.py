@@ -52,17 +52,17 @@ def _clean_and_reindex_notion_document(
     document_ref: DocumentRef,
     index_type: str | None,
     index_node_ids: list[str],
-    requires_initial_indexing: bool,
     lease: KnowledgeIndexingLease,
     start_at: float,
 ) -> None:
     """Idempotently finish a persisted Notion CLEANING phase.
 
     Preconditions: the caller owns ``lease``, the document is already
-    persisted as CLEANING, and vector cleanup is safe to repeat. Postconditions:
-    vector and segment cleanup complete before PARSING plus segment deletion are
-    committed, then indexing runs; lease loss is re-raised and other non-pause
-    failures leave the document in ERROR.
+    persisted as CLEANING, and any node IDs belong to that document.
+    Postconditions: index cleanup targets only known nodes. Even with no nodes
+    or a logged cleanup failure, segment deletion and PARSING are committed
+    before indexing runs. Lease loss propagates for redelivery. Other indexing
+    failures leave the document in ERROR unless it was paused.
     """
 
     try:
@@ -94,7 +94,8 @@ def _clean_and_reindex_notion_document(
             )
             # End the read transaction before the external vector cleanup.
             session.commit()
-            if dataset and (not requires_initial_indexing or index_node_ids):
+            # Index processors interpret an empty list as a request to clear the entire dataset.
+            if dataset and index_node_ids:
                 try:
                     index_processor = IndexProcessorFactory(index_type).init_index_processor()
                     lease.assert_owned()
@@ -196,6 +197,11 @@ def _run_document_indexing_sync_task(
     *,
     lease: KnowledgeIndexingLease,
 ) -> None:
+    """Synchronize one Notion document while the caller owns its indexing lease.
+
+    A changed or unfinished page resumes indexing without clearing other
+    documents' indexes. Lease loss propagates for redelivery.
+    """
     logger.info(click.style(f"Start sync document: {document_id}", fg="green"))
     start_at = time.perf_counter()
     tenant_id = None
@@ -248,7 +254,6 @@ def _run_document_indexing_sync_task(
             document_ref=document_ref,
             index_type=index_type,
             index_node_ids=index_node_ids,
-            requires_initial_indexing=False,
             lease=lease,
             start_at=start_at,
         )
@@ -318,7 +323,7 @@ def _run_document_indexing_sync_task(
             outcome,
         )
         return
-    requires_initial_indexing = False
+
     if last_edited_time == page_edited_time:
         unchanged_outcome = document_repository.complete_unchanged_notion_sync(
             document_ref,
@@ -330,7 +335,6 @@ def _run_document_indexing_sync_task(
         if unchanged_outcome == "stale":
             logger.info(click.style(f"Document {document_id} sync request is stale, skipping", fg="yellow"))
             return
-        requires_initial_indexing = True
         logger.info(
             click.style(
                 f"Document {document_id} has no completed index; indexing the unchanged source",
@@ -356,7 +360,6 @@ def _run_document_indexing_sync_task(
         document_ref=document_ref,
         index_type=index_type,
         index_node_ids=index_node_ids,
-        requires_initial_indexing=requires_initial_indexing,
         lease=lease,
         start_at=start_at,
     )

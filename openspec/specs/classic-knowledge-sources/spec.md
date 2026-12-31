@@ -144,6 +144,12 @@ A knowledge base sync SHALL target enabled, unarchived Notion documents. A singl
 - **WHEN** synchronization and indexing succeed
 - **THEN** the same document contains the new chunks and no longer contains the old text
 
+#### Scenario: Syncing a page without indexed chunks preserves other documents
+
+- **GIVEN** a Notion page has no indexed chunks and another document in the knowledge base has a manually edited child chunk
+- **WHEN** Dify starts or resumes synchronization of the changed page
+- **THEN** Dify reindexes that page and preserves the other document's index and edited child chunk
+
 #### Scenario: A source check failure preserves a previously completed index
 
 - **GIVEN** a document has a completed index and its explicitly selected credential becomes unavailable or the source returns an invalid edit time
