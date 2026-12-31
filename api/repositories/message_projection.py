@@ -1,5 +1,7 @@
 """Snapshot message data in the caller's session before file or extra-content I/O."""
 
+from collections import defaultdict
+from collections.abc import Iterable, Sequence
 from copy import deepcopy
 from typing import cast
 
@@ -9,7 +11,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from models.account import Account
-from models.model import Message, MessageAgentThought, MessageFile
+from models.enums import FeedbackFromSource
+from models.model import Message, MessageAgentThought, MessageFeedback, MessageFile
 from services.entities.message_entities import (
     ConsoleMessageFeedbackRecord,
     ConsoleMessageRecord,
@@ -25,19 +28,54 @@ from services.entities.message_entities import (
 )
 
 
-def snapshot_message(*, message: Message, session: Session) -> MessageSource[MessageRecord]:
-    """Borrow the caller's session and return detached data plus raw file references."""
-    return _message_source(record=_message_record(message=message, session=session), session=session)
+def snapshot_message_page(*, messages: Sequence[Message], session: Session) -> tuple[MessageSource[MessageRecord], ...]:
+    """Detach an actor's page in its original order with one read per related table.
+
+    The caller has already selected the page. Do not load related rows for the
+    pagination lookahead or join the three independent one-to-many collections.
+    """
+    if not messages:
+        return ()
+    ids = [message.id for message in messages]
+    ratings: dict[str, MessageRating] = {}
+    for message_id, rating in session.execute(
+        select(MessageFeedback.message_id, MessageFeedback.rating).where(
+            MessageFeedback.message_id.in_(ids), MessageFeedback.from_source == FeedbackFromSource.USER
+        )
+    ):
+        ratings.setdefault(message_id, MessageRating(rating=rating.value))
+
+    thoughts: dict[str, list[MessageAgentThought]] = defaultdict(list)
+    for thought in session.scalars(
+        select(MessageAgentThought)
+        .where(MessageAgentThought.message_id.in_(ids))
+        .order_by(MessageAgentThought.message_id, MessageAgentThought.position)
+    ):
+        thoughts[thought.message_id].append(thought)
+    files: dict[str, list[MessageFile]] = defaultdict(list)
+    for file in session.scalars(select(MessageFile).where(MessageFile.message_id.in_(ids))):
+        files[file.message_id].append(file)
+
+    return tuple(
+        _message_source(
+            record=_message_record(
+                message=message, rating=ratings.get(message.id), thoughts=thoughts.get(message.id, ())
+            ),
+            files=files.get(message.id, ()),
+        )
+        for message in messages
+    )
 
 
 def snapshot_console_message(*, message: Message, session: Session) -> MessageSource[ConsoleMessageRecord]:
     """Materialize Console fields without restoring files or signing URLs."""
-    return _message_source(record=_console_message_record(message=message, session=session), session=session)
+    record = _console_message_record(message=message, session=session)
+    files = session.scalars(select(MessageFile).where(MessageFile.message_id == message.id))
+    return _message_source(record=record, files=files)
 
 
-def _message_source[RecordT: MessageRecord](*, record: RecordT, session: Session) -> MessageSource[RecordT]:
+def _message_source[RecordT: MessageRecord](*, record: RecordT, files: Iterable[MessageFile]) -> MessageSource[RecordT]:
     """Snapshot file references without restoring files or signing URLs."""
-    files = session.scalars(select(MessageFile).where(MessageFile.message_id == record.id))
     return MessageSource(
         record=record,
         files=tuple(
@@ -54,12 +92,12 @@ def _message_source[RecordT: MessageRecord](*, record: RecordT, session: Session
     )
 
 
-def _message_record(*, message: Message, session: Session) -> MessageRecord:
+def _message_record(
+    *, message: Message, rating: MessageRating | None, thoughts: Iterable[MessageAgentThought]
+) -> MessageRecord:
     # Snapshot stored JSON; restoration and URL signing belong to the query
     # service's file adapter after this database session has closed.
     inputs = deepcopy(cast(dict[str, MessageInputValue], message._inputs))
-    feedback = message.user_feedback_with_session(session=session)
-    thoughts = [snapshot_agent_thought(thought) for thought in message.agent_thoughts_with_session(session=session)]
     return MessageRecord(
         id=message.id,
         conversation_id=message.conversation_id,
@@ -67,10 +105,10 @@ def _message_record(*, message: Message, session: Session) -> MessageRecord:
         inputs=inputs,
         query=message.query,
         answer=message.answer,
-        feedback=MessageRating(rating=feedback.rating.value) if feedback is not None else None,
+        feedback=rating,
         retriever_resources=cast(list[dict[str, JsonValue]] | None, message.retriever_resources),
         created_at=message.created_at,
-        agent_thoughts=thoughts,
+        agent_thoughts=[snapshot_agent_thought(thought) for thought in thoughts],
         message_files=[],
         message_tokens=message.message_tokens,
         answer_tokens=message.answer_tokens,
@@ -112,7 +150,12 @@ def _account_record(account: Account | None) -> MessageAccountRecord | None:
 
 
 def _console_message_record(*, message: Message, session: Session) -> ConsoleMessageRecord:
-    record = _message_record(message=message, session=session)
+    feedback = message.user_feedback_with_session(session=session)
+    record = _message_record(
+        message=message,
+        rating=MessageRating(rating=feedback.rating.value) if feedback is not None else None,
+        thoughts=message.agent_thoughts_with_session(session=session),
+    )
     annotation = message.annotation_with_session(session=session)
     annotation_hit = message.annotation_hit_history_with_session(session=session)
     return ConsoleMessageRecord(

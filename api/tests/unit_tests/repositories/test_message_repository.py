@@ -126,6 +126,66 @@ def _feedback(session: Session, message: Message, *, source: FeedbackFromSource)
     return feedback
 
 
+def test_history_loads_related_records_per_page_without_mixing_messages(
+    sqlite_session_factory: sessionmaker[Session], installation: InstalledAppRef
+) -> None:
+    with sqlite_session_factory.begin() as session:
+        conversation = _conversation(session, installation)
+        messages = [_message(session, conversation, created_at=_TIME + timedelta(seconds=i)) for i in range(6)]
+        for index, message in enumerate(messages):
+            if index % 2:
+                _feedback(session, message, source=FeedbackFromSource.USER)
+                session.add(
+                    MessageFile(
+                        message_id=message.id,
+                        type=FileType.DOCUMENT,
+                        transfer_method=FileTransferMethod.LOCAL_FILE,
+                        upload_file_id=str(uuid4()),
+                        created_by_role=CreatorUserRole.ACCOUNT,
+                        created_by=_ACCOUNT_ID,
+                    )
+                )
+            if index % 3:
+                for position in (2, 1):
+                    session.add(
+                        MessageAgentThought(
+                            message_id=message.id,
+                            position=position,
+                            thought=f"{index}/{position}",
+                            created_by_role=CreatorUserRole.ACCOUNT,
+                            created_by=_ACCOUNT_ID,
+                        )
+                    )
+
+    repository = MessageRepository(session_factory=sqlite_session_factory)
+    reads: list[int] = []
+
+    @event.listens_for(sqlite_session_factory, "after_begin")
+    def count_reads(_session: Session, _transaction: object, connection: Connection) -> None:
+        @event.listens_for(connection, "before_cursor_execute")
+        def count_query(*_: object) -> None:
+            reads[-1] += 1
+
+    for limit in (1, len(messages)):
+        reads.append(0)
+        page = repository.get_message_page(
+            installed_app=installation,
+            app_id=installation.app_id,
+            app_owner_tenant_id=installation.app_owner_tenant_id,
+            actor=MessageAccount(account_id=_ACCOUNT_ID),
+            conversation_id=conversation.id,
+            first_id=None,
+            limit=limit,
+        )
+        assert [item.record.id for item in page.data] == [message.id for message in messages[-limit:]]
+        for index, item in enumerate(page.data, start=len(messages) - limit):
+            assert (item.record.feedback is not None) == bool(index % 2)
+            assert len(item.files) == index % 2
+            expected = [f"{index}/1", f"{index}/2"] if index % 3 else []
+            assert [thought.thought for thought in item.record.agent_thoughts] == expected
+    assert reads[1] == reads[0]
+
+
 def test_page_keeps_cursor_order_and_detaches_complete_message_data(
     sqlite_session_factory: sessionmaker[Session], installation: InstalledAppRef
 ) -> None:
