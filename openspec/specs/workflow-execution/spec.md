@@ -190,3 +190,9 @@ Reaching one or more Human Input nodes (including parallel branches, while rejec
 - **GIVEN** a Workflow or Chatflow that streams an initial prefix and reaches two parallel Human Input nodes `H1` and `H2`
 - **WHEN** the run pauses at both nodes, the caller reconnects with state replay and pause-bridging enabled, submits `H1` (and attempts a duplicate `H1` submission), and then submits `H2`
 - **THEN** submitting `H1` advances `H1`'s branch and re-pauses awaiting only `H2` (rejecting the duplicate `H1` submission and omitting `H1` from replayed waiting forms), and submitting `H2` completes the run without duplicating pre-pause streamed text
+
+#### Scenario: A committed pause remains resumable after a lost commit acknowledgement
+
+- **GIVEN** a Workflow or Chatflow reaches a Human Input checkpoint
+- **WHEN** saving the pause reports a commit error but a fresh read confirms the exact checkpoint just written
+- **THEN** the run remains paused and the caller receives the waiting event, while an earlier checkpoint or an unavailable confirmation cannot establish success

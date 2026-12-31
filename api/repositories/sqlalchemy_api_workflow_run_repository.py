@@ -1169,7 +1169,9 @@ class DifyAPISQLAlchemyWorkflowRunRepository(APIWorkflowRunRepository):
 
         Creates a pause state for a workflow run, storing the current execution
         state and marking the workflow as paused. This is used when a workflow
-        needs to be suspended and later resumed.
+        needs to be suspended and later resumed. If the commit reports an
+        error, return the pause only when a fresh read confirms this exact
+        checkpoint. Otherwise propagate the original error.
 
         Args:
             workflow_run_id: Identifier of the workflow run to pause
@@ -1188,8 +1190,8 @@ class DifyAPISQLAlchemyWorkflowRunRepository(APIWorkflowRunRepository):
         state_obj_key = f"workflow-state-{uuid.uuid4()}.json"
         storage.save(state_obj_key, state.encode())
         previous_state_object_key: str | None = None
+        pause_for_run = select(WorkflowPause).where(WorkflowPause.workflow_run_id == workflow_run_id)
         try:
-            previous_pause_model_query = select(WorkflowPause).where(WorkflowPause.workflow_run_id == workflow_run_id)
             with self._session_maker() as session, session.begin():
                 # Get the workflow run
                 workflow_run = session.scalar(
@@ -1215,7 +1217,7 @@ class DifyAPISQLAlchemyWorkflowRunRepository(APIWorkflowRunRepository):
                     current_payloads=(state,),
                 )
                 #
-                previous_pause = session.scalars(previous_pause_model_query).first()
+                previous_pause = session.scalar(pause_for_run)
                 if previous_pause:
                     previous_state_object_key = previous_pause.state_object_key
                     self._stage_pause_model_deletion(session, previous_pause)
@@ -1251,28 +1253,31 @@ class DifyAPISQLAlchemyWorkflowRunRepository(APIWorkflowRunRepository):
 
                 logger.info("Created workflow pause %s for workflow run %s", pause_model.id, workflow_run_id)
                 pause_entity = _PrivateWorkflowPauseEntity(pause_model=pause_model)
-        except Exception:
-            published = self._is_pause_state_published(workflow_run_id, state_obj_key)
-            if published is False:
-                self._delete_pause_state_object(
-                    state_obj_key,
-                    message="Failed to clean up unpublished workflow pause state",
-                    workflow_run_id=workflow_run_id,
-                )
-            elif published is True and previous_state_object_key is not None:
-                self._delete_pause_state_object(
-                    previous_state_object_key,
-                    message="Failed to clean up replaced workflow pause state",
-                    workflow_run_id=workflow_run_id,
-                )
-            elif published is None:
-                logger.warning(
+        except Exception as error:
+            # A commit can complete before the writer learns its outcome. A
+            # previous checkpoint for this run does not confirm this write.
+            try:
+                with self._session_maker() as verification:
+                    published = verification.scalar(pause_for_run)
+            except Exception:
+                logger.exception(
                     "Preserving workflow pause state after an uncertain database commit, "
                     "workflow_run_id=%s, object_key=%s",
                     workflow_run_id,
                     state_obj_key,
                 )
-            raise
+                raise error from None
+
+            if published is None or published.state_object_key != state_obj_key:
+                self._delete_pause_state_object(
+                    state_obj_key,
+                    message="Failed to clean up unpublished workflow pause state",
+                    workflow_run_id=workflow_run_id,
+                )
+                raise
+
+            logger.warning("Confirmed workflow pause %s after a commit error", published.id, exc_info=True)
+            pause_entity = _PrivateWorkflowPauseEntity(pause_model=published)
 
         if previous_state_object_key is not None:
             self._delete_pause_state_object(
@@ -1281,21 +1286,6 @@ class DifyAPISQLAlchemyWorkflowRunRepository(APIWorkflowRunRepository):
                 workflow_run_id=workflow_run_id,
             )
         return pause_entity
-
-    def _is_pause_state_published(self, workflow_run_id: str, state_object_key: str) -> bool | None:
-        """Check a failed commit without treating an unavailable database as a rollback."""
-        try:
-            with self._session_maker() as session:
-                current_key = session.scalar(
-                    select(WorkflowPause.state_object_key).where(WorkflowPause.workflow_run_id == workflow_run_id)
-                )
-        except Exception:
-            logger.exception(
-                "Could not determine whether workflow pause state was published, workflow_run_id=%s",
-                workflow_run_id,
-            )
-            return None
-        return current_key == state_object_key
 
     def _is_pause_state_still_referenced(self, pause_id: str, state_object_key: str) -> bool | None:
         """Check a failed deletion without guessing whether its commit succeeded."""
