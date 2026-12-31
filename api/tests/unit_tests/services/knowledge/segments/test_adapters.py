@@ -1360,6 +1360,52 @@ def test_segment_update_preserves_or_replaces_attachments(
             assert "image-1" not in probe.deleted_ids[len(deleted_before) :]
 
 
+# spec: classic-knowledge-retrieval/edit-attachments-on-an-economy-segment
+def test_edit_attachments_on_an_economy_segment(
+    indexing_probe: IndexingProbe,
+    sqlite_session_factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.helpers.unit.config_override import apply_config_overrides
+
+    apply_config_overrides(monkeypatch, KEYWORD_DATA_SOURCE_TYPE="database")
+    app, _, probe = indexing_probe
+    context = RequestContext("request", None, "author", "workspace-1")
+    with sqlite_session_factory.begin() as session:
+        dataset = session.get_one(Dataset, "dataset-1")
+        dataset.indexing_technique = IndexTechniqueType.ECONOMY
+        for file_id in ("original", "replacement"):
+            image = _upload(file_id, "workspace-1", f"{file_id}.png")
+            image.extension = "png"
+            image.mime_type = "image/png"
+            session.add(image)
+
+    created = app.create_segment(
+        context,
+        dataset_id="dataset-1",
+        document_id="document-1",
+        values={"content": "chart", "keywords": ["chart"], "attachment_ids": ["original"]},
+    )
+    assert [image.id for image in created.data.attachments] == ["original"]
+    target = {"dataset_id": "dataset-1", "document_id": "document-1", "segment_id": created.data.id}
+    cases: tuple[tuple[dict[str, object], list[str]], ...] = (
+        ({}, ["original"]),
+        ({"attachment_ids": None}, ["original"]),
+        ({"attachment_ids": ["replacement"]}, ["replacement"]),
+        ({"attachment_ids": []}, []),
+    )
+    for changes, expected in cases:
+        updated = app.update_segment(context, **target, values={"content": "chart", **changes})
+        assert updated.data.enabled
+        assert updated.data.status == "completed"
+        assert [image.id for image in updated.data.attachments] == expected
+        reopened = app.get_segment(context, **target)
+        assert [image.id for image in reopened.data.attachments] == expected
+
+    assert probe.writes == 0
+    assert not probe.deleted_ids
+
+
 def test_removing_shared_attachment_keeps_vector_and_other_owner_binding(
     indexing_probe: IndexingProbe,
     sqlite_session_factory: sessionmaker[Session],
