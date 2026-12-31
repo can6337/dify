@@ -517,6 +517,31 @@ def actor_harness(
     )
 
 
+def test_history_and_its_cursor_skip_the_saved_model_prompt(actor_harness: _ActorHarness) -> None:
+    """Only Console diagnostics include the model prompt, which may repeat the full history."""
+    harness = actor_harness
+    with harness.factory.begin() as session:
+        for index in range(3):
+            message = _message(session, harness.conversation, created_at=_TIME + timedelta(seconds=index))
+            message.query = f"question {index}"
+            message.message = [{"role": "user", "content": f"stored model input {index}"}]
+            message.override_model_configs = json.dumps({"pre_prompt": f"configuration {index}"})
+
+    loaded: list[str] = []
+
+    @event.listens_for(harness.factory, "loaded_as_persistent")
+    def observe_model_data(_session: Session, row: object) -> None:
+        if isinstance(row, Message) and not {"message", "override_model_configs"}.issubset(inspect(row).unloaded):
+            loaded.append(row.id)
+
+    page = harness.page(limit=1)
+    assert [item.record.query for item in page.data] == ["question 2"]
+    earlier = harness.page(first_id=page.data[0].record.id, limit=1)
+    assert [item.record.query for item in earlier.data] == ["question 1"]
+    assert earlier.has_more
+    assert loaded == []
+
+
 def test_account_and_end_user_history_empty_pages_and_order(actor_harness: _ActorHarness) -> None:
     harness = actor_harness
     assert harness.page() == MessagePage(limit=2, has_more=False, data=())
