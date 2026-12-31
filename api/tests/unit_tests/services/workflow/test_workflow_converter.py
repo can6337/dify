@@ -19,11 +19,17 @@ from core.app.app_config.entities import (
     ModelConfigEntity,
     PromptTemplateEntity,
 )
+from core.entities.provider_entities import CustomProviderConfiguration
 from core.helper import encrypter
+from core.prompt.simple_prompt_transform import SimplePromptTransform
 from core.prompt.utils.prompt_template_parser import PromptTemplateParser
+from core.workflow.node_runtime import DifyPreparedLLM
 from graphon.enums import BuiltinNodeTypes
 from graphon.model_runtime.entities.llm_entities import LLMMode
-from graphon.model_runtime.entities.message_entities import PromptMessageRole
+from graphon.model_runtime.entities.message_entities import AssistantPromptMessage, PromptMessageRole, UserPromptMessage
+from graphon.nodes.llm.entities import LLMNodeData
+from graphon.nodes.llm.llm_utils import fetch_prompt_messages
+from graphon.runtime import VariablePool
 from graphon.variables.input_entities import VariableEntity, VariableEntityType
 from models.api_based_extension import APIBasedExtension, APIBasedExtensionPoint
 from models.model import Account, App, AppMode, AppModelConfig, IconType
@@ -31,6 +37,7 @@ from models.workflow import Workflow, WorkflowType
 from services.errors.file import UploadFileReferenceNotFoundError
 from services.workflow import workflow_converter as converter_module
 from services.workflow.workflow_converter import WorkflowConverter, WorkflowGraph
+from tests.helpers.unit.core.model_fixtures import make_model_config, make_token_buffer_memory
 
 
 @pytest.fixture
@@ -232,27 +239,71 @@ def test__convert_to_knowledge_retrieval_node_for_workflow_app() -> None:
     assert node["data"]["query_variable_selector"] == ["start", "query"]
 
 
-def test__convert_to_llm_node_for_chatbot_simple_chat_model(default_variables: list[VariableEntity]) -> None:
-    workflow_converter = WorkflowConverter()
-    graph = {"nodes": [workflow_converter._convert_to_start_node(default_variables)], "edges": []}
-    model_config = ModelConfigEntity(provider="openai", model="gpt-4", mode=LLMMode.CHAT.value, parameters={}, stop=[])
+@pytest.mark.parametrize(
+    ("source_mode", "query", "with_history"),
+    [
+        pytest.param(AppMode.CHAT, "Where should I eat?", False, id="first-turn"),
+        pytest.param(AppMode.CHAT, "Where should I eat?", True, id="follow-up"),
+        pytest.param(AppMode.COMPLETION, "", False, id="completion"),
+    ],
+)
+# spec: workflow-authoring/convert-a-completion-or-basic-chat-app-into-a-new-workflow-or-chatflow-draft
+def test_convert_to_llm_node_preserves_simple_chat_model_messages(
+    converter: WorkflowConverter, source_mode: AppMode, query: str, with_history: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The converted node must preserve instruction, history and query order for a simple chat-model prompt."""
+    model = _build_model_config(LLMMode.CHAT)
+    config = make_model_config(provider=model.provider, model=model.model, mode=LLMMode.CHAT)
+    bundle = config.provider_model_bundle
+    bundle.configuration.custom_configuration.provider = CustomProviderConfiguration(credentials={})
+    buffer = make_token_buffer_memory(config)
+    monkeypatch.setattr(bundle.model_type_instance, "get_model_schema", lambda model, credentials: config.model_schema)
+    history = [UserPromptMessage(content="What is local?"), AssistantPromptMessage(content="Try quenelles.")]
+    memory = buffer if with_history else None
+    monkeypatch.setattr(buffer, "get_history_prompt_messages", lambda **_: history)
     prompt_template = PromptTemplateEntity(
         prompt_type=PromptTemplateEntity.PromptType.SIMPLE,
-        simple_prompt_template="You are a helper for {{text_input}} and {{paragraph}}",
+        simple_prompt_template="Recommend restaurants in {{city}}.",
     )
+    original, _ = SimplePromptTransform().get_prompt(
+        app_mode=source_mode,
+        prompt_template_entity=prompt_template,
+        inputs={"city": "Lyon"},
+        query=query,
+        files=[],
+        context=None,
+        memory=memory,
+        model_config=config,
+    )
+    if with_history:
+        assert original[0].role == PromptMessageRole.SYSTEM
+        assert original[1:] == [*history, UserPromptMessage(content=query)]
 
-    node = workflow_converter._convert_to_llm_node(
-        original_app_mode=AppMode.CHAT,
-        new_app_mode=AppMode.ADVANCED_CHAT,
-        model_config=model_config,
-        graph=graph,
+    node = converter._convert_to_llm_node(
+        original_app_mode=source_mode,
+        new_app_mode=converter._get_new_app_mode(_app_model(mode=source_mode)),
+        model_config=model,
+        graph=_build_start_graph(),
         prompt_template=prompt_template,
     )
+    data = LLMNodeData.model_validate(node["data"])
+    assert data.type == BuiltinNodeTypes.LLM
+    assert (data.memory is not None) == (source_mode == AppMode.CHAT)
 
-    assert node["data"]["type"] == BuiltinNodeTypes.LLM
-    assert node["data"]["memory"] is not None
-    assert node["data"]["prompt_template"][0]["role"] == "user"
-    assert "{{#start.text_input#}}" in node["data"]["prompt_template"][0]["text"]
+    variables = VariablePool()
+    variables.add(["start", "city"], "Lyon")
+    converted, _ = fetch_prompt_messages(
+        sys_query=query,
+        sys_files=[],
+        model_instance=DifyPreparedLLM(buffer.model_instance),
+        prompt_template=data.prompt_template,
+        memory=memory,
+        memory_config=data.memory,
+        vision_detail=data.vision.configs.detail,
+        variable_pool=variables,
+        jinja2_variables=data.prompt_config.jinja2_variables,
+    )
+    assert converted == original
 
 
 def test__convert_to_llm_node_for_chatbot_simple_chat_model_with_empty_template(

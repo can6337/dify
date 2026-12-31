@@ -464,7 +464,13 @@ class WorkflowConverter:
         external_data_variable_node_mapping: dict[str, str] | None = None,
     ) -> _NodeType:
         """
-        Convert to LLM Node
+        Build an LLM node for a graph with a Start node.
+
+        For a chat model, Basic Chat uses the simple prompt as system instructions
+        because the current query supplies the user message. Completion uses the
+        simple prompt itself as the user message. A missing simple prompt raises
+        ValueError before stop settings are added to the model parameters.
+
         :param original_app_mode: original app mode
         :param new_app_mode: new app mode
         :param graph: graph
@@ -508,7 +514,8 @@ class WorkflowConverter:
                         template, start_node["data"]["variables"], external_data_variable_node_mapping
                     )
 
-                    prompts = [{"role": "user", "text": template}]
+                    role = "system" if original_app_mode == AppMode.CHAT else "user"
+                    prompts = [{"role": role, "text": template}]
             else:
                 advanced_chat_prompt_template = prompt_template.advanced_chat_prompt_template
 
