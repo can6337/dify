@@ -130,6 +130,10 @@ class AppQueueManager(ABC):
     def execution_state(self) -> AppExecutionState:
         return self._execution_coordinator.state
 
+    def begin_pause(self) -> bool:
+        """Transfer a closed graph to its pause writer unless the listener already requested abort."""
+        return self._execution_coordinator.begin_pause()
+
     def _publish_timeout_stop(self, reason: str) -> None:
         self.publish(
             QueueStopEvent(stopped_by=QueueStopEvent.StopBy.USER_MANUAL, reason=reason),

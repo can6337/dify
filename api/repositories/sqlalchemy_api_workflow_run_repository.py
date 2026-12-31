@@ -30,6 +30,7 @@ from typing import Any, NamedTuple, cast, override
 import sqlalchemy as sa
 from pydantic import ValidationError
 from sqlalchemy import and_, delete, func, null, or_, select, tuple_, update
+from sqlalchemy import event as sqlalchemy_event
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session, load_only, selectinload, sessionmaker
 
@@ -84,9 +85,11 @@ from repositories.types import (
     DailyTerminalsStats,
     DailyTokenCostStats,
 )
+from repositories.workflow.chatflow_reply import stage_paused_chatflow_reply
 from repositories.workflow.upload_file_references import lock_new_workflow_upload_file_references
 from services.external_agents.runtime_contracts import LocalState
 from services.retention.workflow_run.tenant_prefix import tenant_prefix_condition
+from services.workflow.persistence import ChatflowReplySnapshot
 
 logger = logging.getLogger(__name__)
 _HITL_REASON_TYPES = frozenset({PauseReasonType.LEGACY_HUMAN_INPUT_REQUIRED, PauseReasonType.HITL_REQUIRED})
@@ -1163,6 +1166,9 @@ class DifyAPISQLAlchemyWorkflowRunRepository(APIWorkflowRunRepository):
         state_owner_user_id: str,
         state: str,
         pause_reasons: Sequence[GraphonPauseReason | DifyPauseReason],
+        *,
+        chatflow_reply: ChatflowReplySnapshot | None = None,
+        before_publish: Callable[[], None] | None = None,
     ) -> WorkflowPauseEntity:
         """
         Create a new workflow pause state.
@@ -1175,6 +1181,10 @@ class DifyAPISQLAlchemyWorkflowRunRepository(APIWorkflowRunRepository):
             workflow_run_id: Identifier of the workflow run to pause
             state_owner_user_id: User ID who owns the pause state for file storage
             state: Serialized workflow execution state (JSON string)
+            chatflow_reply: Checked turn to commit with this checkpoint. A missing or unrelated
+                message aborts publication. Omit for callers without a Chatflow reply.
+            before_publish: Nonblocking local release of this attempt's task registration
+                after the final SQL flush, before the pause can be claimed.
 
         Returns:
             RepositoryWorkflowPauseEntity representing the created pause state
@@ -1209,12 +1219,20 @@ class DifyAPISQLAlchemyWorkflowRunRepository(APIWorkflowRunRepository):
                         f"Only WorkflowRun with RUNNING or PAUSED status can be paused, "
                         f"workflow_run_id={workflow_run_id}, current_status={workflow_run.status}"
                     )
-                lock_new_workflow_upload_file_references(
-                    session,
-                    tenant_id=workflow_run.tenant_id,
-                    current_payloads=(state,),
-                )
-                #
+                if chatflow_reply is None:
+                    lock_new_workflow_upload_file_references(
+                        session,
+                        tenant_id=workflow_run.tenant_id,
+                        current_payloads=(state,),
+                    )
+                else:
+                    stage_paused_chatflow_reply(
+                        session,
+                        run=workflow_run,
+                        reply=chatflow_reply,
+                        checkpoint=state,
+                        form_ids=[reason.form_id for reason in pause_reasons if isinstance(reason, HumanInputRequired)],
+                    )
                 previous_pause = session.scalars(previous_pause_model_query).first()
                 if previous_pause:
                     previous_state_object_key = previous_pause.state_object_key
@@ -1248,6 +1266,12 @@ class DifyAPISQLAlchemyWorkflowRunRepository(APIWorkflowRunRepository):
                 session.add(pause_model)
                 session.add(workflow_run)
                 session.add_all(pause_reason_models)
+
+                if before_publish is not None:
+                    # Keep the local duplicate guard through the final INSERT.
+                    # The same task may be claimed immediately after commit,
+                    # before this worker dispatches the first notification.
+                    sqlalchemy_event.listen(session, "after_flush_postexec", lambda *_: before_publish(), once=True)
 
                 logger.info("Created workflow pause %s for workflow run %s", pause_model.id, workflow_run_id)
                 pause_entity = _PrivateWorkflowPauseEntity(pause_model=pause_model)

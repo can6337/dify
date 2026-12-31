@@ -18,6 +18,7 @@ class AppExecutionState(Enum):
     PAUSED = auto()
     ABORTING = auto()
     TERMINAL = auto()
+    PAUSING = auto()
 
 
 def app_task_command_channel_key(task_id: str) -> str:
@@ -147,10 +148,26 @@ class AppExecutionCoordinator:
         elif watchdog is not None:
             watchdog.start()
 
-    def mark_paused(self) -> None:
-        watchdog: threading.Timer | None = None
+    def begin_pause(self) -> bool:
+        """After graph close, disarm this attempt before staging a resumable reply.
+
+        An accepted local abort wins. Otherwise the SQL run lock arbitrates
+        durable stops and the worker must still publish a pause or terminal event.
+        """
         with self._lock:
             if self._state is not AppExecutionState.RUNNING:
+                return False
+            self._state = AppExecutionState.PAUSING
+            watchdog = self._detach_watchdog_locked()
+        if watchdog is not None:
+            watchdog.cancel()
+        return True
+
+    def mark_paused(self) -> None:
+        """Complete a committed pause for a running or preparing attempt, preserving prior aborts."""
+        watchdog: threading.Timer | None = None
+        with self._lock:
+            if self._state not in (AppExecutionState.RUNNING, AppExecutionState.PAUSING):
                 return
             self._state = AppExecutionState.PAUSED
             watchdog = self._detach_watchdog_locked()

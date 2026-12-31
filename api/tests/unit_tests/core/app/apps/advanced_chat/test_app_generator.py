@@ -3,15 +3,18 @@ from __future__ import annotations
 import json
 import logging
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
 from decimal import Decimal
 from functools import partial
+from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, override
 from unittest.mock import MagicMock, create_autospec
+from uuid import uuid4
 
 import pytest
 from dify_trace_sdk.emitter import TraceScope
@@ -20,13 +23,14 @@ from pydantic import BaseModel, ValidationError
 from pytest_mock import MockerFixture
 from sqlalchemy import Engine as _app_generator_Engine
 from sqlalchemy import event as sqlalchemy_event
+from sqlalchemy import select
 from sqlalchemy.engine import Engine as _advanced_chat_app_generator_Engine
 from sqlalchemy.orm import Session, sessionmaker
 
 import core.app.apps.advanced_chat.app_generator as app_generator_module
-import core.workflow.nodes.human_input.entities  # noqa: F401
 from constants import UUID_NIL
 from core.app.app_config.entities import AppAdditionalFeatures, WorkflowUIBasedAppConfig
+from core.app.apps import workflow_app_runner
 from core.app.apps.advanced_chat.app_generator import AdvancedChatAppGenerator
 from core.app.apps.advanced_chat.generate_task_pipeline import (
     ConversationSnapshot,
@@ -38,23 +42,31 @@ from core.app.apps.base_app_queue_manager import PublishFrom
 from core.app.apps.exc import GenerateTaskStoppedError
 from core.app.apps.message_based_app_queue_manager import MessageBasedAppQueueManager
 from core.app.apps.workflow import app_generator as wf_app_gen_module
+from core.app.apps.workflow.active_workflow_tasks import get_active_workflow_task_count
 from core.app.entities.app_invoke_entities import (
     AdvancedChatAppGenerateEntity,
     InvokeFrom,
     UserFrom,
     WorkflowAppGenerateEntity,
 )
-from core.app.entities.queue_entities import QueueErrorEvent
+from core.app.entities.queue_entities import AppQueueEvent, QueueErrorEvent, QueueWorkflowPausedEvent
 from core.app.file_access import DatabaseFileAccessController
+from core.app.layers.pause_state_persist_layer import PauseStateLayerConfig
 from core.app.task_pipeline import message_cycle_manager
 from core.app.task_pipeline.message_cycle_manager import MessageCycleManager
 from core.app.workflow.file_runtime import DifyWorkflowFileRuntime
 from core.human_input_v2.resolved_form import ResolvedForm
 from core.human_input_v2.shared.values import RecipientId, TenantId
+from core.repositories.human_input_repository import HumanInputFormSubmissionRepository
 from core.workflow import node_factory as node_factory_module
 from core.workflow.file_reference import build_file_reference
+from core.workflow.llm_node import DifyLLMNode
 from core.workflow.node_factory import DifyNodeFactory
+from core.workflow.nodes.human_input.entities import HumanInputNodeData, ParagraphInputConfig, UserActionConfig
 from core.workflow.system_variables import build_system_variables
+from extensions.ext_code_based_extension import code_based_extension
+from extensions.ext_storage import storage
+from extensions.storage.opendal_storage import OpenDALStorage
 from graphon.engine import Engine as _pause_resume_Engine
 from graphon.engine.command import InMemoryChannel
 from graphon.engine_events import (
@@ -71,7 +83,7 @@ from graphon.enums import BuiltinNodeTypes, NodeType, WorkflowNodeExecutionStatu
 from graphon.file import File, FileTransferMethod, FileType
 from graphon.graph import Graph
 from graphon.model_runtime.errors.invoke import InvokeAuthorizationError
-from graphon.node_events import NodeRunResult, PauseRequestedEvent
+from graphon.node_events import NodeRunResult, PauseRequestedEvent, RunRetrieverResourceEvent, StreamCompletedEvent
 from graphon.nodes.base.entities import OutputVariableEntity
 from graphon.nodes.base.node import Node
 from graphon.nodes.end.entities import EndNodeData
@@ -85,16 +97,19 @@ from models import Workflow as _advanced_chat_app_generator_Workflow
 from models.account import Account as _app_generator_Account
 from models.account import Account as _pause_resume_Account
 from models.enums import ConversationFromSource, EndUserType, MessageStatus
-from models.model import App, AppMode, Conversation, EndUser, Message
+from models.execution_extra_content import HumanInputContent
+from models.model import App, AppMode, Conversation, EndUser, Message, MessageFile
 from models.workflow import Workflow as _app_generator_Workflow
 from models.workflow import Workflow as _pause_resume_Workflow
-from models.workflow import WorkflowType
+from models.workflow import WorkflowPause, WorkflowRun, WorkflowType
 from repositories.human_input_v2.form_repository import Form, FormCreateParams
 from repositories.human_input_v2.sqlalchemy_form_repository import SQLAlchemyFormRepository
+from repositories.sqlalchemy_api_workflow_run_repository import DifyAPISQLAlchemyWorkflowRunRepository
 from services.errors.conversation import ConversationNotExistsError
 from services.file_service import UploadFileCreator
 from services.human_input_v2.submission_service import HumanInputSubmissionService
 from services.workflow_run_agg import WorkflowRunAgg
+from tasks.app_generate import workflow_execute_task as resume_task
 from tests.helpers.unit.config_override import apply_config_overrides
 from tests.helpers.unit.model_factories import make_upload_file
 from tests.unit_tests.core.workflow.knowledge_retrieval_test_utils import make_knowledge_retriever
@@ -1937,3 +1952,380 @@ def test_resume_emits_resumption_start_reason(mocker: MockerFixture) -> None:
     resumed_events = _run_with_optional_pause(resumed_state, pause_on=None)
     resume_start = next(event for event in resumed_events if isinstance(event, GraphRunStartedEvent))
     assert resume_start.reason == WorkflowStartReason.RESUMPTION
+
+
+@pytest.fixture
+def approval_chatflow(
+    sqlite_engine: _app_generator_Engine,
+    sqlite_session: Session,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[App, _app_generator_Workflow, EndUser]:
+    """Persist an approval between two local model contexts with independent checkpoint storage."""
+    app = _app_generator_make_app()
+    user = _make_end_user()
+    workflow = _app_generator_make_workflow(features={"retriever_resource": {"enabled": True}})
+    approval = HumanInputNodeData(
+        title="Approval",
+        form_content="Decision: {{#$output.answer#}}",
+        inputs=[ParagraphInputConfig(output_variable_name="answer")],
+        user_actions=[UserActionConfig(id="approve", title="Approve")],
+    )
+    llm = {
+        "type": "llm",
+        "model": {"provider": "test", "name": "test", "mode": "chat"},
+        "prompt_template": [],
+        "context": {"enabled": False},
+        "reasoning_format": "separated",
+    }
+    graph = {
+        "nodes": [
+            {"id": "start", "data": {"type": "start", **StartNodeData(title="Start").model_dump(mode="json")}},
+            {"id": "early", "data": {"title": "Early", **llm}},
+            {"id": "before", "data": {"type": "answer", "title": "Before", "answer": "before "}},
+            {"id": "approval", "data": {"type": "human-input", **approval.model_dump(mode="json")}},
+            {"id": "late", "data": {"title": "Late", **llm}},
+            {"id": "after", "data": {"type": "answer", "title": "After", "answer": "after"}},
+        ],
+        "edges": [
+            {"id": "start-early", "source": "start", "target": "early"},
+            {"id": "early-before", "source": "early", "target": "before"},
+            {"id": "before-approval", "source": "before", "target": "approval"},
+            {"id": "approval-late", "source": "approval", "target": "late", "sourceHandle": "approve"},
+            {"id": "late-after", "source": "late", "target": "after"},
+        ],
+    }
+    workflow.graph = json.dumps(graph)
+    upload = make_upload_file(tenant_id=workflow.tenant_id)
+    sqlite_session.add_all([app, user, workflow, upload])
+    sqlite_session.commit()
+    attachment = File(
+        file_type=FileType.DOCUMENT,
+        transfer_method=FileTransferMethod.LOCAL_FILE,
+        reference=build_file_reference(record_id=upload.id),
+    ).model_dump(mode="json")
+    monkeypatch.setattr(type(app_generator_module.db), "engine", property(lambda _: sqlite_engine))
+    monkeypatch.setattr(storage, "storage_runner", OpenDALStorage(scheme="fs", root=str(tmp_path)), raising=False)
+
+    def run_model(node: DifyLLMNode) -> Generator[RunRetrieverResourceEvent | StreamCompletedEvent]:
+        """Return two model contexts without contacting a provider."""
+        yield RunRetrieverResourceEvent(
+            context="context",
+            retriever_resources=[
+                {"dataset_id": "kb", "document_id": "doc", "segment_id": segment, "content": f"{node.id} {segment}"}
+                for segment in (("A", "B") if node.id == "early" else ("B", "C"))
+            ],
+        )
+        yield StreamCompletedEvent(
+            node_run_result=NodeRunResult(
+                status=WorkflowNodeExecutionStatus.SUCCEEDED,
+                outputs={
+                    "text": "text",
+                    "reasoning_content": f"{node.id} reasoning",
+                    "files": [attachment] if node.id == "early" else [],
+                },
+            )
+        )
+
+    monkeypatch.setattr(
+        DifyNodeFactory,
+        "_build_llm_compatible_node_init_kwargs",
+        lambda *args, **kwargs: {
+            "model_instance": None,
+            "llm_file_saver": None,
+            "prompt_message_serializer": None,
+            "polling_finalizer": lambda: None,
+        },
+    )
+    monkeypatch.setattr(DifyLLMNode, "_run", run_model)
+    return app, workflow, user
+
+
+def _start_approval(
+    chatflow: tuple[App, _app_generator_Workflow, EndUser], run_id: str, sessions: sessionmaker[Session]
+) -> Generator[Mapping[str, Any] | str]:
+    """Launch the actual graph worker and leave stream consumption to the test."""
+    app, workflow, user = chatflow
+    with sessions() as session:
+        return _make_generator().generate(
+            app_model=app,
+            workflow=workflow,
+            user=user,
+            args={"query": "hello", "inputs": {}},
+            invoke_from=InvokeFrom.SERVICE_API,
+            workflow_run_id=run_id,
+            streaming=True,
+            pause_state_config=PauseStateLayerConfig(sessions, workflow.created_by),
+            session=session,
+        )
+
+
+# spec: workflow-execution/a-second-recipient-resumes-a-chatflow-before-the-original-stream-is-read
+def test_chatflow_pause_notification_can_resume_from_current_message(
+    approval_chatflow: tuple[App, _app_generator_Workflow, EndUser],
+    sqlite_session_factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finish a resume before reading the old stream, including a timeout racing with delivery."""
+
+    class QueueWithLateTimeout(MessageBasedAppQueueManager):
+        @override
+        def _publish(self, event: AppQueueEvent, pub_from: PublishFrom) -> None:
+            """Fire the old watchdog after checkpoint commit and before the pause event."""
+            if isinstance(event, QueueWorkflowPausedEvent):
+                self._execution_coordinator._handle_timeout()
+            super()._publish(event, pub_from)
+
+    for queue_type in (MessageBasedAppQueueManager, QueueWithLateTimeout):
+        monkeypatch.setattr(app_generator_module, "MessageBasedAppQueueManager", queue_type)
+        _assert_resume_before_reading(approval_chatflow, sqlite_session_factory, monkeypatch)
+
+
+def _assert_resume_before_reading(
+    approval_chatflow: tuple[App, _app_generator_Workflow, EndUser],
+    sqlite_session_factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finish the real resume task before draining the previous attempt's queue."""
+    run_id = str(uuid4())
+    delivered = Event()
+    release_notification = Event()
+    deliveries: list[tuple[MessageStatus, str, list[str], dict[str, str]]] = []
+    forms: list[str] = []
+
+    def record_delivery(*, kwargs: dict[str, str], queue: str) -> None:
+        """Read a committed checkpoint, message and form link before live form publication."""
+        with sqlite_session_factory() as observer:
+            pause = observer.scalar(select(WorkflowPause).where(WorkflowPause.workflow_run_id == run_id))
+            message = observer.scalar(select(Message).where(Message.workflow_run_id == run_id))
+            assert pause is not None
+            assert pause.resumed_at is None
+            assert message is not None
+            links = observer.scalars(
+                select(HumanInputContent.form_id).where(HumanInputContent.message_id == message.id)
+            )
+            assert list(links) == [kwargs["form_id"]]
+            files = observer.scalars(select(MessageFile).where(MessageFile.message_id == message.id))
+            assert files.one().upload_file_id is not None
+            deliveries.append(
+                (
+                    message.status,
+                    message.answer,
+                    [r["content"] for r in message.retriever_resources],
+                    message.message_metadata_dict.get("reasoning", {}),
+                )
+            )
+            forms.append(kwargs["form_id"])
+        delivered.set()
+        assert release_notification.wait(30)
+
+    monkeypatch.setattr(workflow_app_runner.dispatch_human_input_form_delivery_task, "apply_async", record_delivery)
+    stream = _start_approval(approval_chatflow, run_id, sqlite_session_factory)
+    try:
+        # Keep V1 dispatch in progress while another caller submits the form
+        # and claims the checkpoint with the same public task ID.
+        assert delivered.wait(10), list(stream)
+        assert deliveries == [(MessageStatus.PAUSED, "before ", ["early A", "early B"], {"early": "early reasoning"})]
+        HumanInputFormSubmissionRepository().mark_submitted(
+            form_id=forms[0],
+            recipient_id=None,
+            selected_action_id="approve",
+            form_data={"answer": "yes"},
+            submission_user_id=None,
+            submission_end_user_id=None,
+        )
+        published: list[dict[str, Any]] = []
+
+        class Publisher:
+            def publish(self, payload: bytes) -> None:
+                """Capture the task's actual stream payloads without a broker."""
+                published.append(json.loads(payload))
+
+        monkeypatch.setattr(resume_task.MessageBasedAppGenerator, "get_response_topic", lambda *args: Publisher())
+        resume_task._resume_app_execution({"workflow_run_id": run_id}, knowledge_retrieval=make_knowledge_retriever())
+    finally:
+        release_notification.set()
+    assert [event["answer"] for event in published if event["event"] == "message"] == ["after"]
+    (metadata,) = [event["metadata"] for event in published if event["event"] == "message_end"]
+    assert [r["content"] for r in metadata["retriever_resources"]] == ["early A", "early B", "late C"]
+    assert metadata["reasoning"] == {"early": "early reasoning", "late": "late reasoning"}
+
+    responses = [event for event in stream if isinstance(event, Mapping)]
+    assert [event["answer"] for event in responses if event["event"] == "message"] == ["before "]
+    assert responses[-1]["event"] == "workflow_paused"
+    with sqlite_session_factory() as observer:
+        assert observer.get_one(WorkflowRun, run_id).status == "succeeded"
+        message = observer.scalar(select(Message).where(Message.workflow_run_id == run_id))
+        assert message is not None
+        assert message.status == MessageStatus.NORMAL
+        assert message.answer == "before after"
+        files = observer.scalars(select(MessageFile).where(MessageFile.message_id == message.id))
+        assert files.one().upload_file_id is not None
+        assert [r["content"] for r in message.retriever_resources] == ["early A", "early B", "late C"]
+        assert message.message_metadata_dict["reasoning"] == metadata["reasoning"]
+
+
+def test_chatflow_pause_rollback_leaves_no_reply_or_checkpoint(
+    approval_chatflow: tuple[App, _app_generator_Workflow, EndUser],
+    sqlite_session_factory: sessionmaker[Session],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reject checkpoint commit after staging the reply. No form or partial answer may escape."""
+    run_id = str(uuid4())
+    notifications: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        workflow_app_runner.dispatch_human_input_form_delivery_task,
+        "apply_async",
+        lambda **kwargs: notifications.append(kwargs),
+    )
+
+    def reject_pause(session: Session) -> None:
+        """Fail the checkpoint transaction only, allowing normal terminal cleanup."""
+        if any(isinstance(row, WorkflowPause) for row in session.new):
+            raise RuntimeError("checkpoint rejected")
+
+    sqlalchemy_event.listen(Session, "before_commit", reject_pause)
+    try:
+        events = [
+            event
+            for event in _start_approval(approval_chatflow, run_id, sqlite_session_factory)
+            if isinstance(event, Mapping)
+        ]
+    finally:
+        sqlalchemy_event.remove(Session, "before_commit", reject_pause)
+
+    assert notifications == []
+    assert not {event["event"] for event in events}.intersection({"workflow_paused", "human_input_required"})
+    assert not list(tmp_path.rglob("workflow-state-*.json"))
+    with sqlite_session_factory() as observer:
+        assert observer.get_one(WorkflowRun, run_id).status == "failed"
+        assert observer.scalar(select(WorkflowPause)) is None
+        assert observer.scalar(select(HumanInputContent)) is None
+        assert observer.scalar(select(MessageFile)) is None
+        message = observer.scalar(select(Message).where(Message.workflow_run_id == run_id))
+        assert message is not None
+        assert message.status == MessageStatus.ERROR
+        assert message.answer == ""
+        assert not message.retriever_resources
+
+
+def _check_before_answer(
+    approval_chatflow: tuple[App, _app_generator_Workflow, EndUser],
+    sqlite_session: Session,
+    config_overrides: Callable[..., None],
+) -> None:
+    """Delay the short first answer until completion, replacing its text and hiding sources."""
+    code_based_extension.init()
+    config_overrides(MODERATION_BUFFER_SIZE=300)
+    _, workflow, _ = approval_chatflow
+    workflow._features = json.dumps(
+        {
+            "sensitive_word_avoidance": {
+                "enabled": True,
+                "type": "keywords",
+                "config": {
+                    "keywords": "before",
+                    "inputs_config": {"enabled": False},
+                    "outputs_config": {"enabled": True, "preset_response": "Checked"},
+                },
+            }
+        }
+    )
+    sqlite_session.commit()
+
+
+def test_durable_stop_during_chatflow_pause_upload_wins(
+    approval_chatflow: tuple[App, _app_generator_Workflow, EndUser],
+    sqlite_session_factory: sessionmaker[Session],
+    sqlite_session: Session,
+    config_overrides: Callable[..., None],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stop while staging storage rejects the pause and retains only delivered checked text."""
+    save = storage.save
+    notifications: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        workflow_app_runner.dispatch_human_input_form_delivery_task,
+        "apply_async",
+        lambda **kwargs: notifications.append(kwargs),
+    )
+
+    def stop_during_save(key: str, data: bytes) -> None:
+        """Request durable stop from a separate transaction after blob staging."""
+        assert get_active_workflow_task_count() == 1
+        save(key, data)
+        with sqlite_session_factory() as session:
+            run = session.get_one(WorkflowRun, run_id)
+            assert run.task_id is not None
+            DifyAPISQLAlchemyWorkflowRunRepository(sqlite_session_factory).stop_paused_workflow_task(
+                tenant_id=run.tenant_id, app_id=run.app_id, task_id=run.task_id, owner=None
+            )
+
+    monkeypatch.setattr(storage, "save", stop_during_save)
+    for pending_tail in (False, True):
+        run_id = str(uuid4())
+        if pending_tail:
+            _check_before_answer(approval_chatflow, sqlite_session, config_overrides)
+        events = list(_start_approval(approval_chatflow, run_id, sqlite_session_factory))
+        assert notifications == []
+        assert not list(tmp_path.rglob("workflow-state-*.json"))
+        chunks = [
+            event["answer"]
+            for event in events
+            if isinstance(event, Mapping) and event["event"] in {"message", "message_replace"}
+        ]
+        assert chunks == ([] if pending_tail else ["before "])
+        with sqlite_session_factory() as observer:
+            assert observer.get_one(WorkflowRun, run_id).status == "stopped", events
+            assert observer.scalar(select(WorkflowPause)) is None
+            assert observer.scalar(select(HumanInputContent)) is None
+            message = observer.scalar(select(Message).where(Message.workflow_run_id == run_id))
+            assert message is not None
+            assert message.status == MessageStatus.NORMAL
+            assert message.answer == "".join(chunks)
+            expected: list[str] = [] if pending_tail else ["early A", "early B"]
+            assert [r["content"] for r in message.retriever_resources] == expected
+
+
+# spec: workflow-execution/a-chatflow-saves-its-partial-reply-before-showing-the-form
+def test_chatflow_detached_at_start_still_checks_answer_before_pausing(
+    approval_chatflow: tuple[App, _app_generator_Workflow, EndUser],
+    sqlite_session: Session,
+    sqlite_session_factory: sessionmaker[Session],
+    config_overrides: Callable[..., None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Close at workflow_started. The worker still checks and stores the unread tail."""
+    _check_before_answer(approval_chatflow, sqlite_session, config_overrides)
+    allow_model = Event()
+    original_run = DifyLLMNode._run
+
+    def after_first_response(node: DifyLLMNode) -> Generator[RunRetrieverResourceEvent | StreamCompletedEvent]:
+        """Hold the graph until its caller has received the first event."""
+        assert allow_model.wait(10)
+        yield from original_run(node)
+
+    monkeypatch.setattr(DifyLLMNode, "_run", after_first_response)
+    monkeypatch.setattr(
+        workflow_app_runner.dispatch_human_input_form_delivery_task, "apply_async", lambda **kwargs: None
+    )
+    run_id = str(uuid4())
+    stream = _start_approval(approval_chatflow, run_id, sqlite_session_factory)
+    try:
+        start = next(stream)
+        assert isinstance(start, Mapping)
+        assert start["event"] == "workflow_started"
+    finally:
+        allow_model.set()
+        stream.close()
+    with sqlite_session_factory() as observer:
+        assert observer.get_one(WorkflowRun, run_id).status == "paused"
+        assert observer.scalar(select(WorkflowPause).where(WorkflowPause.workflow_run_id == run_id)) is not None
+        message = observer.scalar(select(Message).where(Message.workflow_run_id == run_id))
+        assert message is not None
+        assert message.status == MessageStatus.PAUSED
+        assert message.answer == "Checked"
+        assert not message.retriever_resources
+        assert message.message_metadata_dict["reasoning"] == {"early": "early reasoning"}

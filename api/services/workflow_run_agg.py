@@ -4,10 +4,12 @@ import logging
 from collections.abc import Generator, Sequence
 from contextlib import closing
 from dataclasses import replace
+from functools import partial
 
 from sqlalchemy import Engine
 from sqlalchemy.orm import sessionmaker
 
+from core.app.apps.advanced_chat.app_runner import AdvancedChatAppRunner
 from core.app.apps.pipeline.pipeline_runner import PipelineRunner
 from core.app.apps.workflow_app_runner import PreparedWorkflowRun, WorkflowBasedAppRunner
 from core.app.entities.app_invoke_entities import (
@@ -348,6 +350,11 @@ class WorkflowRunAgg:
         self._runner.publish_human_input_results(self._entry, pending, forms, self._published_form_ids)
 
     def _persist_pause(self, event: GraphRunPausedEvent) -> None:
+        """After graph close, prepare checked output before publishing the active checkpoint.
+
+        Propagate stop and preparation failures to the existing terminal layers.
+        No reader acknowledgment or database lock spans reply preparation.
+        """
         form_ids = tuple(
             form_id
             for reason in event.reasons
@@ -382,6 +389,8 @@ class WorkflowRunAgg:
         elapsed_time = entity.workflow_execution_timing.finish()
         config = self._pause_state_config
         snapshot = None
+        chatflow_reply = None
+        release_task = None
         if config is not None:
             wrapper = (
                 _WorkflowGenerateEntityWrapper(entity=entity)
@@ -395,6 +404,11 @@ class WorkflowRunAgg:
                     serialized_graph_runtime_state=self._runtime_state.dumps(),
                     serialized_response_stream_filter_state=self._entry.response_stream_filter.dumps(),
                 ).dumps()
+                if isinstance(self._runner, AdvancedChatAppRunner) and self._runner.reply is not None:
+                    release_task = self._runner.release_task
+                    chatflow_reply = self._runner.reply.prepare_pause(self._runtime_state)
+                    if chatflow_reply is None:
+                        raise WorkflowPauseStoppedError("Chatflow stopped before checkpoint publication")
         execution = self._persistence_layer.workflow_execution
         execution.status = WorkflowExecutionStatus.PAUSED
         execution.accumulated_elapsed_time = elapsed_time
@@ -408,10 +422,14 @@ class WorkflowRunAgg:
         self._persistence_layer.persist_unfinished_nodes_synchronously()
         self._workflow_execution_repository.save_synchronously(execution)
         if config is not None and snapshot is not None:
-            repository = self._api_run_repository()
-            repository.create_workflow_pause(
+            publish = partial(
+                self._api_run_repository().create_workflow_pause,
                 workflow_run_id=self._run_id,
                 state_owner_user_id=config.state_owner_user_id,
                 state=snapshot,
                 pause_reasons=self.pause_reasons,
             )
+            if chatflow_reply is None:
+                publish()
+            else:
+                publish(chatflow_reply=chatflow_reply, before_publish=release_task)

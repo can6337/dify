@@ -55,6 +55,7 @@ from repositories.types import (
     DailyTerminalsStats,
     DailyTokenCostStats,
 )
+from services.workflow.persistence import ChatflowReplySnapshot
 
 
 class RunsWithRelatedCountsDict(TypedDict):
@@ -578,6 +579,9 @@ class APIWorkflowRunRepository(Protocol):
         state_owner_user_id: str,
         state: str,
         pause_reasons: Sequence[GraphonPauseReason | DifyPauseReason],
+        *,
+        chatflow_reply: ChatflowReplySnapshot | None = None,
+        before_publish: Callable[[], None] | None = None,
     ) -> WorkflowPauseEntity:
         """
         Create a new workflow pause state.
@@ -590,6 +594,10 @@ class APIWorkflowRunRepository(Protocol):
             workflow_run_id: Identifier of the workflow run to pause
             state_owner_user_id: User ID who owns the pause state for file storage
             state: Serialized workflow execution state (JSON string)
+            chatflow_reply: Checked turn to commit with this checkpoint. A missing or unrelated
+                message aborts publication. Omit for callers without a Chatflow reply.
+            before_publish: Nonblocking local release of this attempt's task registration
+                after the final SQL flush, before the pause can be claimed.
 
         Returns:
             WorkflowPauseEntity representing the created pause state
