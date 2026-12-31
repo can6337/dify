@@ -3,14 +3,16 @@ import logging
 import time
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from threading import Thread
 from typing import Any
 
 from dify_trace_sdk.events import MessageCompleted
+from pydantic import OnErrorOmit, TypeAdapter, ValidationError
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
+from typing_extensions import TypedDict
 
 from core.app.apps.base_app_queue_manager import AppQueueManager, PublishFrom
 from core.app.apps.common.graph_runtime_state_support import GraphRuntimeStateSupport
@@ -92,8 +94,40 @@ from models.model import AppMode
 from models.workflow import Workflow, WorkflowRun
 from repositories.file.upload_file_repository import lock_and_validate_owned_upload_files_in_session
 from services.file_reference_parser import trusted_upload_file_ids
+from services.knowledge.entities.citation import RetrievalSourceMetadata
 
 logger = logging.getLogger(__name__)
+
+
+class _PausedMessageMetadata(TypedDict, total=False):
+    """Fields accumulated across attempts. Ignore invalid legacy entries independently."""
+
+    retriever_resources: OnErrorOmit[list[OnErrorOmit[RetrievalSourceMetadata]]]
+    reasoning: OnErrorOmit[dict[str, OnErrorOmit[str]]]
+
+
+_paused_metadata = TypeAdapter(_PausedMessageMetadata)
+
+
+def _has_citation_details(source: RetrievalSourceMetadata) -> bool:
+    """Restore identifiable or displayable sources, ignoring empty entries and bare scores or ranks."""
+    if source.knowledge_fs_citation or source.files:
+        return True
+    return any(
+        value and value.strip()
+        for value in (
+            source.dataset_id,
+            source.dataset_name,
+            source.document_id,
+            source.document_asset_id,
+            source.document_name,
+            source.segment_id,
+            source.index_node_hash,
+            source.content,
+            source.title,
+            source.summary,
+        )
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,15 +165,19 @@ class MessageSnapshot:
     created_at: datetime
     status: MessageStatus
     answer: str
+    # Only a paused turn needs its saved sources and reasoning after the session closes.
+    message_metadata: str | None = field(default=None, repr=False)
 
     @classmethod
     def from_message(cls, message: Message) -> "MessageSnapshot":
+        """Snapshot loaded message fields, carrying saved metadata only for paused turns."""
         return cls(
             id=message.id,
             query=message.query,
             created_at=message.created_at,
             status=message.status,
             answer=message.answer,
+            message_metadata=message.message_metadata if message.status == MessageStatus.PAUSED else None,
         )
 
 
@@ -160,6 +198,7 @@ class AdvancedChatAppGenerateTaskPipeline(GraphRuntimeStateSupport):
         dialogue_count: int,
         draft_var_saver_factory: DraftVariableSaverFactory,
     ):
+        """Build an attempt from loaded snapshots, restoring only a paused message's reply."""
         self._base_task_pipeline = BasedGenerateTaskPipeline(
             application_generate_entity=application_generate_entity,
             queue_manager=queue_manager,
@@ -195,12 +234,12 @@ class AdvancedChatAppGenerateTaskPipeline(GraphRuntimeStateSupport):
         )
 
         self._task_state = WorkflowTaskState()
-        self._seed_task_state_from_message(message)
         self._message_cycle_manager = MessageCycleManager(
             application_generate_entity=application_generate_entity, task_state=self._task_state
         )
 
         self._application_generate_entity = application_generate_entity
+        self._seed_task_state_from_message(message)
         self._workflow_id = workflow.id
         self._workflow_features_dict = workflow.features_dict
         self._workflow_tenant_id = workflow.tenant_id
@@ -217,8 +256,28 @@ class AdvancedChatAppGenerateTaskPipeline(GraphRuntimeStateSupport):
         self._seed_graph_runtime_state_from_queue_manager()
 
     def _seed_task_state_from_message(self, message: MessageSnapshot) -> None:
-        if message.status == MessageStatus.PAUSED and message.answer:
-            self._task_state.answer = message.answer
+        """Seed a new task from a paused message, even before its first text chunk.
+
+        Ignore malformed metadata without losing the answer or other valid entries.
+        Use the same citation rules as live retrieval. Cumulative usage comes from the runtime.
+        """
+        if message.status != MessageStatus.PAUSED:
+            return
+        self._task_state.answer = message.answer
+        if not message.message_metadata:
+            return
+        try:
+            saved = _paused_metadata.validate_json(message.message_metadata)
+        except ValidationError:
+            logger.warning("Skipping unreadable paused metadata for message %s", message.id)
+            return
+
+        self._task_state.metadata.reasoning = saved.get("reasoning", {})
+        sources = [source for source in saved.get("retriever_resources", []) if _has_citation_details(source)]
+        if sources and self._application_generate_entity.app_config.additional_features:
+            self._message_cycle_manager.handle_retriever_resources(
+                QueueRetrieverResourcesEvent(retriever_resources=sources)
+            )
 
     def process(
         self,
@@ -729,7 +788,11 @@ class AdvancedChatAppGenerateTaskPipeline(GraphRuntimeStateSupport):
         queue_message: WorkflowQueueMessage | MessageQueueMessage | None = None,
         **kwargs,
     ) -> Generator[StreamResponse]:
-        """Flush checked output before pause delivery and persistence, without completing the message trace."""
+        """For a started run, commit checked output before the first form or pause response.
+
+        Clients may immediately resume or stop reading. Leave the trace open and
+        propagate save failures without sending a form or marking the message saved.
+        """
         validated_state = self._ensure_graph_runtime_initialized()
         yield from self._flush_output_moderation(tts_publisher=tts_publisher, queue_message=queue_message)
         responses = self._workflow_response_converter.workflow_pause_to_stream_response(
@@ -740,12 +803,6 @@ class AdvancedChatAppGenerateTaskPipeline(GraphRuntimeStateSupport):
         for reason in event.reasons:
             if isinstance(reason, HumanInputRequired):
                 self._persist_human_input_extra_content(form_id=reason.form_id)
-        yield from responses
-        resolved_state: RuntimeState | None = None
-        try:
-            resolved_state = self._ensure_graph_runtime_initialized()
-        except ValueError:
-            resolved_state = None
 
         with self._database_session() as session:
             # Serialize the message's pause state with durable stop on the run.
@@ -758,12 +815,13 @@ class AdvancedChatAppGenerateTaskPipeline(GraphRuntimeStateSupport):
                 )
                 .with_for_update()
             )
-            self._save_message(session=session, graph_runtime_state=resolved_state)
+            self._save_message(session=session, graph_runtime_state=validated_state)
             message = self._get_message(session=session)
             if message is not None and workflow_run_status == WorkflowExecutionStatus.PAUSED:
                 message.status = MessageStatus.PAUSED
-            self._message_saved_on_pause = True
+        self._message_saved_on_pause = True
         self._base_task_pipeline.queue_manager.publish(QueueAdvancedChatMessageEndEvent(), PublishFrom.TASK_PIPELINE)
+        yield from responses
 
     def _handle_workflow_failed_event(
         self,
