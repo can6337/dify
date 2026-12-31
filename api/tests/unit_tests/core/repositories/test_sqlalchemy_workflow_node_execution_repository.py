@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
@@ -30,6 +31,8 @@ from core.repositories.sqlalchemy_workflow_node_execution_repository import (
 from core.workflow.file_reference import build_file_reference
 from core.workflow.node_execution_process_data import WORKFLOW_TOOL_ROOT_APP_ID_KEY
 from enums.creator import CreatorUserRole
+from extensions.ext_storage import storage
+from extensions.storage.opendal_storage import OpenDALStorage
 from graphon.entities import (
     WorkflowNodeExecution as _sqlalchemy_workflow_node_execution_repository_WorkflowNodeExecution,
 )
@@ -45,7 +48,12 @@ from graphon.entities.workflow_node_execution import (
 from graphon.entities.workflow_node_execution import (
     WorkflowNodeExecutionStatus as _workflow_node_execution_truncation_WorkflowNodeExecutionStatus,
 )
-from graphon.enums import BuiltinNodeTypes, WorkflowNodeExecutionMetadataKey, WorkflowNodeExecutionStatus
+from graphon.enums import (
+    BuiltinNodeTypes,
+    WorkflowExecutionStatus,
+    WorkflowNodeExecutionMetadataKey,
+    WorkflowNodeExecutionStatus,
+)
 from graphon.enums import (
     WorkflowNodeExecutionStatus as _RepositoryExecutionStatus,
 )
@@ -58,10 +66,16 @@ from models import (
 from models import (
     WorkflowNodeExecutionTriggeredFrom as _workflow_node_execution_truncation_WorkflowNodeExecutionTriggeredFrom,
 )
-from models.enums import ExecutionOffLoadType
+from models.enums import ExecutionOffLoadType, WorkflowRunTriggeredFrom
 from models.model import UploadFile
 from models.tools import ToolFile
-from models.workflow import WorkflowNodeExecutionModel, WorkflowNodeExecutionOffload, WorkflowNodeExecutionTriggeredFrom
+from models.workflow import (
+    WorkflowNodeExecutionModel,
+    WorkflowNodeExecutionOffload,
+    WorkflowNodeExecutionTriggeredFrom,
+    WorkflowRun,
+    WorkflowType,
+)
 from models.workflow import (
     WorkflowNodeExecutionModel as _sqlalchemy_workflow_node_execution_repository_WorkflowNodeExecutionModel,
 )
@@ -1211,6 +1225,108 @@ class TestWorkflowNodeExecutionConflictHandlingCases:
                 assert row.status == WorkflowNodeExecutionStatus.SUCCEEDED
                 assert row.outputs_dict == {"result": "done"}
                 assert row.process_data_dict == {"workflow_agent_binding_id": "binding-id"}
+
+        def test_late_retry_preserves_cleanup_of_a_resumed_node(
+            self,
+            repository: SQLAlchemyWorkflowNodeExecutionRepository,
+            conflict_database: ConflictDatabase,
+        ) -> None:
+            """A pause can resume, but a delayed retry must not reopen a node failed by cleanup."""
+            paused = _execution(status=WorkflowNodeExecutionStatus.PAUSED)
+            repository.save_with_execution_data(paused)
+            resumed = paused.model_copy(update={"status": WorkflowNodeExecutionStatus.RUNNING})
+            repository.save(resumed)
+            assert repository.get_by_workflow_execution("run-1")[0].status == WorkflowNodeExecutionStatus.RUNNING
+
+            failed = resumed.model_copy(
+                update={
+                    "status": WorkflowNodeExecutionStatus.FAILED,
+                    "error": "aborted",
+                    "finished_at": naive_utc_now(),
+                }
+            )
+            repository.save_many([failed])
+            retry = resumed.model_copy(update={"status": WorkflowNodeExecutionStatus.RETRY})
+            repository.save_with_execution_data(retry)
+
+            stored = conflict_database.session.scalars(select(WorkflowNodeExecutionModel)).one()
+            assert stored.status == failed.status
+            assert stored.error == failed.error
+            assert stored.finished_at == failed.finished_at
+
+        @pytest.mark.parametrize("stopped", [False, True], ids=["success", "failure-after-stop"])
+        @pytest.mark.parametrize("during_upload", [False, True], ids=["before-payload-read", "during-retry-upload"])
+        def test_delayed_retry_preserves_finished_execution_and_offloads(
+            self,
+            repository: SQLAlchemyWorkflowNodeExecutionRepository,
+            conflict_database: ConflictDatabase,
+            monkeypatch: pytest.MonkeyPatch,
+            tmp_path: Path,
+            during_upload: bool,
+            stopped: bool,
+        ) -> None:
+            """Finish the same node between the retry's first commit and its payload merge."""
+            monkeypatch.setattr(
+                storage, "storage_runner", OpenDALStorage(scheme="fs", root=str(tmp_path)), raising=False
+            )
+            monkeypatch.setattr(dify_config, "WORKFLOW_VARIABLE_TRUNCATION_MAX_SIZE", 200)
+            monkeypatch.setattr(dify_config, "WORKFLOW_VARIABLE_TRUNCATION_STRING_LENGTH", 100)
+            history = [{"retry_index": 1, "error": "timeout" * 100}]
+            retry = _execution(status=WorkflowNodeExecutionStatus.RETRY, process_data={"__dify_retry_history": history})
+            retry.error = "timeout"
+            if stopped:
+                # Both the stop-converted retry and the actual node failure persist as FAILED.
+                stopped_at = naive_utc_now()
+                with conflict_database.session_factory.begin() as session:
+                    session.add(
+                        WorkflowRun(
+                            id="run-1",
+                            tenant_id="test-tenant-id",
+                            app_id="test-app-id",
+                            workflow_id=retry.workflow_id,
+                            type=WorkflowType.WORKFLOW,
+                            triggered_from=WorkflowRunTriggeredFrom.APP_RUN,
+                            version="1",
+                            status=WorkflowExecutionStatus.STOPPED,
+                            error="cancelled",
+                            stop_requested_at=stopped_at,
+                            finished_at=stopped_at,
+                            created_by_role=CreatorUserRole.ACCOUNT,
+                            created_by="test-user-id",
+                        )
+                    )
+            finished = retry.model_copy(
+                update={
+                    "status": WorkflowNodeExecutionStatus.FAILED if stopped else WorkflowNodeExecutionStatus.SUCCEEDED,
+                    "error": "node failed" if stopped else None,
+                    "outputs": {"answer": "done" * 200},
+                    "process_data": {"__dify_retry_history": history, "step": "final"},
+                    "finished_at": naive_utc_now(),
+                }
+            )
+
+            def finish(*_args: object) -> None:
+                repository.save_with_execution_data(finished)
+
+            # Trigger the competing writer either before or after the retry reads its detached row.
+            if during_upload:
+                target, hook = UploadFile, "before_insert"
+            else:
+                target, hook = conflict_database.session_factory, "after_commit"
+            event.listen(target, hook, finish, once=True)
+            try:
+                repository.save_with_execution_data(retry)
+            finally:
+                event.remove(target, hook, finish)
+
+            [stored] = repository.get_by_workflow_execution("run-1")
+            assert stored.status == finished.status
+            assert stored.error == finished.error
+            assert stored.finished_at == finished.finished_at
+            assert stored.outputs == finished.outputs
+            assert stored.process_data == finished.process_data
+            assert stored.get_truncated_outputs() is not None
+            assert stored.get_truncated_process_data() is not None
 
         def test_duplicate_id_in_another_run_raises_without_inserting_a_new_row(
             self,

@@ -8,12 +8,12 @@ import logging
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, override
+from typing import Any, NamedTuple, cast, override
 
 import psycopg2.errors
 from pymysql.err import IntegrityError as MySQLIntegrityError
 from sqlalchemy import and_, or_, select, update
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import CursorResult, Engine
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
@@ -51,6 +51,22 @@ logger = logging.getLogger(__name__)
 class _InputsOutputsTruncationResult:
     truncated_value: Mapping[str, Any]
     offload: WorkflowNodeExecutionOffload
+
+
+class _ExecutionDataSnapshot(NamedTuple):
+    """The persisted outcome and payloads before offloading, including any stop conversion."""
+
+    status: WorkflowNodeExecutionStatus
+    error: str | None
+    inputs: str | None
+    process_data: str | None
+    outputs: str | None
+    execution_metadata: str | None
+
+    @classmethod
+    def from_row(cls, row: WorkflowNodeExecutionModel) -> "_ExecutionDataSnapshot":
+        """Capture the serialized fields that the payload merge must not overwrite after a competing save."""
+        return cls(row.status, row.error, row.inputs, row.process_data, row.outputs, row.execution_metadata)
 
 
 class SQLAlchemyWorkflowNodeExecutionRepository(WorkflowNodeExecutionRepository):
@@ -365,25 +381,27 @@ class SQLAlchemyWorkflowNodeExecutionRepository(WorkflowNodeExecutionRepository)
         """Persist a node execution together with its execution data.
 
         For an execution in this repository's scope, persist the row and its offloads
-        as in ``save`` followed by ``_save_execution_data``. If a live snapshot loses
-        an insert race to a terminal row, leave both that row and its offloads alone.
+        as in ``save`` followed by ``_save_execution_data``. A live snapshot cannot
+        overwrite a terminal row or its offloads, even if it won the initial insert.
         """
+        live_snapshot = execution.status in _LIVE_STATUSES
         if (
-            execution.status not in _LIVE_STATUSES
+            not live_snapshot
             and not self._needs_truncation(execution.inputs)
             and not self._needs_truncation(execution.outputs)
-            and self._save(execution, with_execution_data=True)
+            and self._save(execution, with_execution_data=True) is not None
         ):
             return
-        if self._save(execution, with_execution_data=False):
-            self._save_execution_data(execution)
+        saved = self._save(execution, with_execution_data=False)
+        if saved is not None:
+            self._save_execution_data(execution, saved=saved if live_snapshot else None)
 
-    def _save(self, execution: WorkflowNodeExecution, *, with_execution_data: bool) -> bool:
+    def _save(self, execution: WorkflowNodeExecution, *, with_execution_data: bool) -> _ExecutionDataSnapshot | None:
         """Write an execution snapshot without changing its identity.
 
         Only terminal snapshots with small inputs and outputs can include execution data.
-        Return False when process data needs offloading or a late live snapshot lost to a
-        terminal insert. Propagate conflicts outside the execution's owner scope.
+        Return the committed snapshot, or None if process data needs offloading or a live
+        snapshot lost to a terminal write. Propagate conflicts outside the execution's owner scope.
         """
         execution_data = execution if with_execution_data else None
         try:
@@ -399,7 +417,7 @@ class SQLAlchemyWorkflowNodeExecutionRepository(WorkflowNodeExecutionRepository)
                     self._to_db_model(execution), execution_data=execution_data, insert_conflict=error
                 )
         except _ExecutionDataNeedsOffloadError:
-            return False
+            return None
         except Exception:
             logger.exception("Failed to save workflow node execution after all retries")
             raise
@@ -520,7 +538,7 @@ class SQLAlchemyWorkflowNodeExecutionRepository(WorkflowNodeExecutionRepository)
         *,
         execution_data: WorkflowNodeExecution | None = None,
         insert_conflict: IntegrityError | None = None,
-    ) -> bool:
+    ) -> _ExecutionDataSnapshot | None:
         """
         Persist the database model to the database.
 
@@ -538,7 +556,7 @@ class SQLAlchemyWorkflowNodeExecutionRepository(WorkflowNodeExecutionRepository)
             insert_conflict: On retry, update only the winner in this scope or re-raise the original error.
 
         Returns:
-            True after a committed write, False if a concurrent terminal insert supersedes this live snapshot.
+            The committed snapshot after stop handling, or None if a terminal write supersedes this live snapshot.
 
         Raises:
             _ExecutionDataNeedsOffloadError: ``execution_data`` was given but its process data
@@ -575,7 +593,7 @@ class SQLAlchemyWorkflowNodeExecutionRepository(WorkflowNodeExecutionRepository)
                     )
                     raise insert_conflict
                 if live_snapshot and status not in _LIVE_STATUSES:
-                    return False
+                    return None
 
             current_result_payloads = (
                 db_model.process_data,
@@ -624,12 +642,14 @@ class SQLAlchemyWorkflowNodeExecutionRepository(WorkflowNodeExecutionRepository)
                 raise _ExecutionDataNeedsOffloadError
 
             if existing:
+                statement = update(WorkflowNodeExecutionModel).where(*execution_scope)
+                if live_snapshot:
+                    # A terminal writer can commit after the lookup and before this UPDATE.
+                    statement = statement.where(WorkflowNodeExecutionModel.status.in_(_LIVE_STATUSES))
                 # Dataclass defaults can include fields owned by other stores.
                 # Copy only the fields populated by execution conversion.
-                session.execute(
-                    update(WorkflowNodeExecutionModel)
-                    .where(*execution_scope)
-                    .values(
+                result = session.execute(
+                    statement.values(
                         index=db_model.index,
                         predecessor_node_id=db_model.predecessor_node_id,
                         node_execution_id=db_model.node_execution_id,
@@ -654,19 +674,29 @@ class SQLAlchemyWorkflowNodeExecutionRepository(WorkflowNodeExecutionRepository)
                     # ORM has no objects to bring in line with the UPDATE.
                     .execution_options(synchronize_session=False)
                 )
+                if live_snapshot and cast(CursorResult, result).rowcount == 0:
+                    return None
             else:
                 # Add new record
                 session.add(db_model)
 
+            saved = _ExecutionDataSnapshot.from_row(db_model)
             session.commit()
 
             # Update the in-memory cache for faster subsequent lookups
             # Only cache if we have a node_execution_id to use as the cache key
             if db_model.node_execution_id:
                 self._node_execution_cache[db_model.node_execution_id] = db_model
-            return True
+            return saved
 
-    def _save_execution_data(self, execution: WorkflowNodeExecution):
+    def _save_execution_data(
+        self, execution: WorkflowNodeExecution, *, saved: _ExecutionDataSnapshot | None = None
+    ) -> None:
+        """Attach payloads unless a competing save superseded this live execution.
+
+        For live executions, ``saved`` records the first write after stop handling.
+        Recheck the row under lock after uploading outside the transaction.
+        """
         domain_model = execution
         converter = WorkflowRuntimeTypeConverter()
         untruncated_inputs, untruncated_process_data, untruncated_outputs = (
@@ -680,11 +710,18 @@ class SQLAlchemyWorkflowNodeExecutionRepository(WorkflowNodeExecutionRepository)
             )
             db_model: WorkflowNodeExecutionModel | None = session.execute(query).scalars().first()
 
-        if db_model is not None:
-            offload_data = db_model.offload_data
-        else:
+        if saved is not None and (db_model is None or db_model.status != saved.status):
+            return
+        if db_model is None:
             db_model = self._to_db_model(domain_model)
-            offload_data = db_model.offload_data
+        # A stopped retry and a later node failure both have status FAILED. Live
+        # rows can legitimately gain Agent and Tool IDs before this read.
+        before_upload = _ExecutionDataSnapshot.from_row(db_model)
+        if saved is not None and saved.status == WorkflowNodeExecutionStatus.FAILED and before_upload != saved:
+            return
+        # Compare database-to-database values to respect the backend's timestamp precision.
+        timing = db_model.finished_at, db_model.elapsed_time
+        offload_data = db_model.offload_data
 
         if domain_model.inputs is not None:
             result = self._truncate_and_upload(
@@ -737,18 +774,20 @@ class SQLAlchemyWorkflowNodeExecutionRepository(WorkflowNodeExecutionRepository)
 
         db_model.offload_data = offload_data
         with self._session_factory() as session, session.begin():
-            existing = session.get(WorkflowNodeExecutionModel, db_model.id, with_for_update=True)
-            if db_model.status in (
-                WorkflowNodeExecutionStatus.RUNNING,
-                WorkflowNodeExecutionStatus.PAUSED,
-                WorkflowNodeExecutionStatus.RETRY,
-            ):
+            if db_model.status in _LIVE_STATUSES:
                 apply_workflow_stop_to_node(
                     db_model,
                     get_stopped_workflow_run(
                         session, tenant_id=self._tenant_id, workflow_run_id=db_model.workflow_run_id, lock=True
                     ),
                 )
+            existing = session.get(WorkflowNodeExecutionModel, db_model.id, with_for_update=True)
+            if saved is not None and (
+                existing is None
+                or _ExecutionDataSnapshot.from_row(existing) != before_upload
+                or (existing.finished_at, existing.elapsed_time) != timing
+            ):
+                return
             lock_new_workflow_upload_file_references(
                 session,
                 tenant_id=self._tenant_id,
