@@ -127,13 +127,17 @@ class TriggerDebugService:
     def _poll_schedule(
         self, *, node_config: NodeConfigDict, tenant_id: str, user_id: str, app_id: str
     ) -> TriggerDebugEvent | None:
-        """Initialize or consume a user's schedule tick according to its stored next run time."""
+        """Consume a due draft schedule event, or return None while waiting.
+
+        Reuse the pending time only for the same cron expression and timezone.
+        A timezone edit starts a new wait at this poll. Schedule and store errors propagate.
+        """
         config = ScheduleService.to_schedule_config(node_config)
         cron_hash = hashlib.sha256(config.cron_expression.encode()).hexdigest()
         cache_key = f"schedule_debug_runtime:{tenant_id}:{user_id}:{app_id}:{node_config['id']}:{cron_hash}"
         runtime = self._schedules.get_runtime(cache_key)
         now = self._now()
-        if runtime is None:
+        if runtime is None or runtime.timezone != config.timezone:
             runtime = ScheduleDebugRuntime(
                 cache_key=cache_key,
                 timezone=config.timezone,

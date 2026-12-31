@@ -91,6 +91,13 @@ Draft trigger debugging SHALL support single-node polling and ordered multi-node
 - **THEN** the node executes immediately with empty inputs
 - **AND** when the editor polls multi-node debug on that schedule node, it initializes a temporary debug runtime and returns waiting until the schedule's next run time is reached, then fires once and clears the debug runtime
 
+#### Scenario: Multi-node debug follows a changed schedule timezone
+
+- **GIVEN** an editor is waiting for a draft schedule trigger in multi-node debug
+- **WHEN** the editor polls again after the draft timezone changes and the cron expression stays the same
+- **THEN** the trigger waits for the next occurrence in the new timezone and fires once when due
+- **AND** an occurrence due only in the previous timezone does not trigger the draft
+
 #### Scenario: Plugin debug dispatch rejects mismatched providers and ignores cancelled events
 
 - **GIVEN** a draft plugin trigger node waiting in the debug pool for a subscription and provider

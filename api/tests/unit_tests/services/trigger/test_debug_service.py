@@ -1,6 +1,8 @@
 """Trigger debug wiring uses actual controllers, workflows and Redis transport failures."""
 
 from collections.abc import Iterator
+from datetime import UTC, datetime
+from typing import Never
 from uuid import uuid4
 
 import pytest
@@ -8,10 +10,14 @@ from redis import Redis
 from redis.backoff import NoBackoff
 from redis.retry import Retry
 
+from core.workflow.nodes.trigger_schedule.entities import TriggerScheduleNodeData
 from extensions.ext_application_services import application_services
 from extensions.ext_redis import RedisClientWrapper
+from graphon.entities.graph_config import NodeConfigDict
 from repositories.trigger.debug_repository import RedisTriggerDebugRepository
 from services.trigger.debug_events import WebhookDebugEvent, build_webhook_pool_key
+from services.trigger.debug_service import TriggerDebugEvent, TriggerDebugService
+from tests.helpers.unit.redis_commands import RedisCommandEmulator
 from tests.unit_tests.controllers.console.workspace import test_trigger_oauth_client
 from tests.unit_tests.controllers.console.workspace.test_trigger_oauth_client import _Harness
 
@@ -60,3 +66,42 @@ def test_unsupported_node_keeps_validation_error(harness: _Harness) -> None:
                 user_id=harness.account_id,
                 app_id=str(uuid4()),
             )
+
+
+@pytest.mark.parametrize(
+    ("original_timezone", "new_timezone", "due_at_nine_utc"),
+    [("UTC", "America/New_York", False), ("America/New_York", "UTC", True)],
+)
+# spec: trigger-workflow-execution/multi-node-debug-follows-a-changed-schedule-timezone
+def test_schedule_debug_recalculates_due_time_after_timezone_change(
+    monkeypatch: pytest.MonkeyPatch, original_timezone: str, new_timezone: str, due_at_nine_utc: bool
+) -> None:
+    def unexpected_plugin_event(**_kwargs: object) -> Never:
+        raise AssertionError("A schedule must not invoke a plugin")
+
+    now = datetime(2026, 1, 1, 8, 58, tzinfo=UTC)
+    with Redis() as client:
+        monkeypatch.setattr(client, "execute_command", RedisCommandEmulator())
+        redis = RedisClientWrapper()
+        redis.initialize(client)
+        store = RedisTriggerDebugRepository(redis=redis)
+        debug = TriggerDebugService(
+            events=store, schedules=store, invoke_plugin_event=unexpected_plugin_event, now=lambda: now
+        )
+
+        def poll(timezone: str) -> TriggerDebugEvent | None:
+            schedule = TriggerScheduleNodeData(mode="cron", cron_expression="0 9 * * *", timezone=timezone)
+            return debug.select_events(
+                node_configs=[NodeConfigDict(id="schedule", data=schedule)],
+                tenant_id="tenant",
+                user_id="user",
+                app_id="app",
+            )
+
+        assert poll(original_timezone) is None
+        now = now.replace(minute=59)
+        assert poll(new_timezone) is None
+        now = now.replace(hour=9, minute=0)
+        event = poll(new_timezone)
+        assert (event is not None) == due_at_nine_utc
+        assert poll(new_timezone) is None
