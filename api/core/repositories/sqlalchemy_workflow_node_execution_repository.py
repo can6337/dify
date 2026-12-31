@@ -663,7 +663,13 @@ class SQLAlchemyWorkflowNodeExecutionRepository(WorkflowNodeExecutionRepository)
             if db_model.node_execution_id:
                 self._node_execution_cache[db_model.node_execution_id] = db_model
 
-    def _save_execution_data(self, execution: WorkflowNodeExecution):
+    def _save_execution_data(self, execution: WorkflowNodeExecution) -> None:
+        """Attach payloads for an execution in this repository's scope.
+
+        Prepare uploads outside the write transaction. A live snapshot that was
+        finalized during preparation must leave the final row and its offloads
+        intact. Upload and database errors propagate to the caller.
+        """
         domain_model = execution
         converter = WorkflowRuntimeTypeConverter()
         untruncated_inputs, untruncated_process_data, untruncated_outputs = (
@@ -734,18 +740,17 @@ class SQLAlchemyWorkflowNodeExecutionRepository(WorkflowNodeExecutionRepository)
 
         db_model.offload_data = offload_data
         with self._session_factory() as session, session.begin():
-            existing = session.get(WorkflowNodeExecutionModel, db_model.id, with_for_update=True)
-            if db_model.status in (
-                WorkflowNodeExecutionStatus.RUNNING,
-                WorkflowNodeExecutionStatus.PAUSED,
-                WorkflowNodeExecutionStatus.RETRY,
-            ):
-                apply_workflow_stop_to_node(
-                    db_model,
-                    get_stopped_workflow_run(
-                        session, tenant_id=self._tenant_id, workflow_run_id=db_model.workflow_run_id, lock=True
-                    ),
+            # Expiry and cancellation lock the run before its nodes.
+            live = db_model.status in _LIVE_STATUSES
+            stopped_run = None
+            if live:
+                stopped_run = get_stopped_workflow_run(
+                    session, tenant_id=self._tenant_id, workflow_run_id=db_model.workflow_run_id, lock=True
                 )
+            existing = session.get(WorkflowNodeExecutionModel, db_model.id, with_for_update=True)
+            if live and existing is not None and existing.status not in _LIVE_STATUSES:
+                return
+            apply_workflow_stop_to_node(db_model, stopped_run)
             lock_new_workflow_upload_file_references(
                 session,
                 tenant_id=self._tenant_id,
