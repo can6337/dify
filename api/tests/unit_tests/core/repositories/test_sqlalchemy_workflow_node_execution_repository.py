@@ -13,8 +13,10 @@ from unittest.mock import Mock
 import psycopg2.errors
 import pytest
 from sqlalchemy import Engine, event, select
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.sql import ClauseElement
 
 from configs import dify_config
 from core.repositories.celery_workflow_node_execution_repository import CeleryWorkflowNodeExecutionRepository
@@ -607,6 +609,59 @@ class TestSqlalchemyWorkflowNodeExecutionRepositoryCases:
                 ).all()
                 == []
             )
+
+    @staticmethod
+    def test_pause_payload_locks_the_run_before_the_node_like_expiry(
+        monkeypatch: pytest.MonkeyPatch, sqlite_engine: Engine, sqlite_session_factory: sessionmaker[Session]
+    ) -> None:
+        repo = _repository(monkeypatch, sqlite_session_factory)
+        paused = _execution(status=WorkflowNodeExecutionStatus.PAUSED)
+        repo.save(paused)
+        locks: list[str] = []
+
+        def record(_conn: object, clause: ClauseElement, *_args: object) -> None:
+            # SQLite omits row locks when compiling. Inspect the same statements for PostgreSQL.
+            sql = str(clause.compile(dialect=postgresql.dialect()))
+            if sql.endswith("FOR UPDATE"):
+                locks.append(sql)
+
+        event.listen(sqlite_engine, "before_execute", record)
+        try:
+            repo._save_execution_data(paused)
+        finally:
+            event.remove(sqlite_engine, "before_execute", record)
+
+        assert "FROM workflow_runs" in locks[0]
+        assert "FROM workflow_node_executions" in locks[1]
+
+    @staticmethod
+    # spec: workflow-runs-and-retention/a-pending-pause-cannot-reopen-a-failed-node
+    def test_pause_payload_cannot_overwrite_a_concurrent_failure(
+        monkeypatch: pytest.MonkeyPatch, sqlite_session_factory: sessionmaker[Session]
+    ) -> None:
+        repo = _repository(monkeypatch, sqlite_session_factory)
+        paused = _execution(status=WorkflowNodeExecutionStatus.PAUSED, process_data={"step": "waiting"})
+        finished_at = naive_utc_now()
+
+        def expire_while_processing_payload(
+            _values: Mapping[str, Any] | None, execution_id: str, _type: ExecutionOffLoadType
+        ) -> None:
+            with sqlite_session_factory.begin() as session:
+                node = session.get_one(WorkflowNodeExecutionModel, execution_id)
+                node.status = WorkflowNodeExecutionStatus.FAILED
+                node.error = "Agent timed out"
+                node.finished_at = finished_at
+                node.process_data = json.dumps({"step": "expired"})
+
+        monkeypatch.setattr(repo, "_truncate_and_upload", expire_while_processing_payload)
+        repo.save_with_execution_data(paused)
+
+        with sqlite_session_factory() as session:
+            saved = session.get_one(WorkflowNodeExecutionModel, paused.id)
+            assert saved.status == WorkflowNodeExecutionStatus.FAILED
+            assert saved.error == "Agent timed out"
+            assert saved.finished_at == finished_at
+            assert saved.process_data_dict == {"step": "expired"}
 
     @staticmethod
     def test_save_with_execution_data_writes_a_finished_node_once(

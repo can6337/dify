@@ -52,6 +52,12 @@ Every secret environment variable value in workflow or node inputs, process data
 - **WHEN** a member inspects the node execution traces for both runs
 - **THEN** the secret appears masked in both inline previews and offloaded data, the retried node displays its retry attempt ahead of the final trace flagged as truncated, and the stopped run projects cancellation metadata onto the External Agent trace as failed without mutating finalized records
 
+#### Scenario: A pending pause cannot reopen a failed node
+
+- **GIVEN** a workflow is recording the details of a paused node
+- **WHEN** the node fails before those details finish saving
+- **THEN** the node trace SHALL keep the failure, its recorded details and its completion time
+
 ### Requirement: Compute timezone-aligned daily workflow statistics for published app runs
 
 Workflow Statistics SHALL report daily run count, distinct callers, total tokens, and (for Workflow apps only) average interactions per caller, counting published app runs while excluding draft debugging runs. Start and end timestamps SHALL be interpreted in the authenticated Console user's profile timezone (rejecting invalid or reversed ranges), applied with an inclusive start and exclusive end, and grouped by calendar date in that timezone while omitting zero-run days.
