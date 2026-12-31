@@ -74,6 +74,13 @@ Conversation management (`last_id`, `limit` 1–100, `pinned`, `-updated_at`; re
 - **WHEN** a member lists conversations on the `workflow` app or calls rename on the `chat` app with `auto_generate=false` and no `name`
 - **THEN** the `workflow` request is rejected as not a chat app and the rename fails as requiring a name
 
+#### Scenario: Reloading an installed chat restores the current rating
+
+- **GIVEN** a member has rated a reply in their installed chat
+- **WHEN** the member reopens the conversation
+- **THEN** the reply shows the rating recorded for that member and reflects later changes or revocation
+- **AND** a review by a different account is not shown as the member's rating
+
 ### Requirement: Enforce published speech settings and message ownership
 
 Speech synthesis MUST respect the installed application's published feature switch even when the caller supplies a voice. Only messages from the caller's live conversations in that application are eligible for speech.
