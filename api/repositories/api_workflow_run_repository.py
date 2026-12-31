@@ -610,7 +610,12 @@ class APIWorkflowRunRepository(Protocol):
     def stop_paused_workflow_task(
         self, *, tenant_id: str, app_id: str, task_id: str, owner: tuple[CreatorUserRole, str] | None
     ) -> WorkflowRun | None:
-        """Admit a task by its durable owner, record stop intent, and finish a paused run."""
+        """Lock the scoped run, check its owner when supplied, and record stop intent.
+
+        Return None for a missing or ineligible run and reject an owner mismatch.
+        Return the admitted run after commit. For a pause or repeated stop,
+        conditional node updates preserve results completed during cancellation.
+        """
         ...
 
     def backfill_workflow_pause_task_id(

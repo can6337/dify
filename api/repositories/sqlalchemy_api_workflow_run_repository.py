@@ -1539,6 +1539,9 @@ class DifyAPISQLAlchemyWorkflowRunRepository(APIWorkflowRunRepository):
         ``owner=None`` preserves app-scoped Workflow API cancellation. Chat
         callers supply the initiating account or end user. The run lock is also
         taken by resume, so a stopped run cannot be changed back to running.
+        Return None for missing or ineligible runs and raise WorkflowTaskOwnerMismatchError
+        on owner mismatch. A running task only records intent. A paused or already
+        stopped task also closes unfinished nodes in the same transaction.
         """
         stmt = (
             select(WorkflowRun)
@@ -1606,24 +1609,7 @@ class DifyAPISQLAlchemyWorkflowRunRepository(APIWorkflowRunRepository):
                 )
                 .values(status=HumanInputFormStatus.EXPIRED, updated_at=finished_at)
             )
-            unfinished_nodes = session.scalars(
-                select(WorkflowNodeExecutionModel).where(
-                    WorkflowNodeExecutionModel.tenant_id == tenant_id,
-                    WorkflowNodeExecutionModel.workflow_run_id == workflow_run.id,
-                    WorkflowNodeExecutionModel.status.in_(
-                        [
-                            WorkflowNodeExecutionStatus.RUNNING,
-                            WorkflowNodeExecutionStatus.PAUSED,
-                            WorkflowNodeExecutionStatus.RETRY,
-                        ]
-                    ),
-                )
-            )
-            for node in unfinished_nodes:
-                node.status = WorkflowNodeExecutionStatus.FAILED
-                node.error = workflow_run.error
-                node.finished_at = finished_at
-                node.elapsed_time = max((finished_at - node.created_at).total_seconds(), 0.0)
+            self._stop_unfinished_nodes(session, workflow_run, finished_at)
             state_object_key = pause.state_object_key if pause is not None else None
             if pause is not None:
                 session.execute(delete(WorkflowPauseReason).where(WorkflowPauseReason.pause_id == pause.id))
@@ -1636,6 +1622,53 @@ class DifyAPISQLAlchemyWorkflowRunRepository(APIWorkflowRunRepository):
             except Exception:
                 logger.exception("Failed to delete stopped workflow state, workflow_run_id=%s", workflow_run.id)
         return workflow_run
+
+    @staticmethod
+    def _stop_unfinished_nodes(session: Session, run: WorkflowRun, finished_at: datetime) -> None:
+        """Fail unfinished nodes of the locked, stopped run in the caller's transaction.
+
+        Terminal writers can finish a node without locking the run. A missed update
+        preserves their result. Database errors propagate and roll back with the run.
+        """
+        unfinished = (
+            WorkflowNodeExecutionModel.tenant_id == run.tenant_id,
+            WorkflowNodeExecutionModel.workflow_run_id == run.id,
+            # Use fixed parameters because expanding IN binds cannot run with executemany.
+            or_(
+                WorkflowNodeExecutionModel.status == WorkflowNodeExecutionStatus.RUNNING,
+                WorkflowNodeExecutionModel.status == WorkflowNodeExecutionStatus.PAUSED,
+                WorkflowNodeExecutionModel.status == WorkflowNodeExecutionStatus.RETRY,
+            ),
+        )
+        # Order the writes by ID to acquire node locks in the same order as other batch writers.
+        candidates = session.execute(
+            select(WorkflowNodeExecutionModel.id, WorkflowNodeExecutionModel.created_at)
+            .where(*unfinished)
+            .order_by(WorkflowNodeExecutionModel.id)
+        )
+        updates = [
+            {"target_id": node_id, "node_elapsed": max((finished_at - created_at).total_seconds(), 0.0)}
+            for node_id, created_at in candidates
+        ]
+        if not updates:
+            return
+        result = session.connection().execute(
+            update(WorkflowNodeExecutionModel)
+            .where(*unfinished, WorkflowNodeExecutionModel.id == sa.bindparam("target_id"))
+            .values(
+                status=WorkflowNodeExecutionStatus.FAILED,
+                error=run.error,
+                finished_at=finished_at,
+                elapsed_time=sa.bindparam("node_elapsed"),
+            ),
+            updates,
+        )
+        if result.supports_sane_multi_rowcount() and 0 <= result.rowcount < len(updates):
+            logger.debug(
+                "Workflow stop skipped %d node executions that no longer matched, workflow_run_id=%s",
+                len(updates) - result.rowcount,
+                run.id,
+            )
 
     @override
     def fail_workflow_pause(
