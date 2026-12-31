@@ -29,6 +29,10 @@ from core.rag.rerank.rerank_type import RerankMode
 from core.rag.retrieval.retrieval_methods import RetrievalMethod
 from enums.creator import CreatorUserRole
 from extensions.storage.storage_type import StorageType
+from graphon.model_runtime.entities.common_entities import I18nObject
+from graphon.model_runtime.entities.model_entities import AIModelEntity, FetchFrom, ModelType
+from graphon.model_runtime.entities.rerank_entities import RerankDocument, RerankResult
+from graphon.model_runtime.errors.invoke import InvokeAuthorizationError
 from models.dataset import (
     ChildChunk,
     Dataset,
@@ -888,6 +892,122 @@ class TestRetrievalServiceInternals:
             internal_dataset.id: ("document-1",)
         }
         processor_instance.invoke.assert_called_once()
+
+    # spec: classic-knowledge-retrieval/filter-semantic-matches-by-reranked-score
+    # spec: classic-knowledge-retrieval/filter-semantic-matches-without-reranking
+    def test_semantic_text_search_filters_by_the_final_score(
+        self, app: Flask, monkeypatch: pytest.MonkeyPatch, sqlite_session: Session, vector_engine: Engine
+    ) -> None:
+        dataset = _dataset()
+        dataset.index_struct = '{"type": "test"}'
+        sqlite_session.add(dataset)
+        sqlite_session.commit()
+        # Providers may filter on a similarity score without returning it in the document metadata.
+        candidates = [
+            (0.82, Document(page_content="Returns policy", metadata={"doc_id": "returns"})),
+            (0.61, Document(page_content="Password reset", metadata={"doc_id": "reset"})),
+        ]
+        thresholds: list[float | None] = []
+
+        @dataclass
+        class ScoredVector:
+            dataset: Dataset
+            session: None
+            vector_type: str
+            resolve_vector_type = staticmethod(retrieval_service_module.Vector.resolve_vector_type)
+
+            def search_by_vector(
+                self, query: str, *, top_k: int, score_threshold: float | None, **kwargs: object
+            ) -> list[Document]:
+                assert kwargs["document_ids_filter"] == ["allowed"]
+                assert kwargs["filter"] == {"group_id": [self.dataset.id]}
+                thresholds.append(score_threshold)
+                return [doc for score, doc in candidates[:top_k] if score > (score_threshold or 0.0)]
+
+        class TextModel:
+            def get_model_schema(self) -> AIModelEntity:
+                return AIModelEntity(
+                    model="text",
+                    label=I18nObject(en_US="Text"),
+                    model_type=ModelType.RERANK,
+                    fetch_from=FetchFrom.PREDEFINED_MODEL,
+                    model_properties={},
+                )
+
+            def invoke_rerank(self, *, docs: list[str], **kwargs: object) -> RerankResult:
+                scores = {"Returns policy": 0.11, "Password reset": 0.96}
+                return RerankResult(
+                    model="text",
+                    docs=[RerankDocument(index=i, text=text, score=scores[text]) for i, text in enumerate(docs)],
+                )
+
+        def resolve_model(self: retrieval_service_module.ModelManager, *, model: str, **kwargs: object) -> TextModel:
+            if model == "unavailable":
+                raise InvokeAuthorizationError("not authorized")
+            if not candidates:
+                pytest.fail("An empty search should not resolve a reranker")
+            return TextModel()
+
+        def supports_vision(self: retrieval_service_module.ModelManager, *, model: str, **kwargs: object) -> bool:
+            if model == "unavailable":
+                pytest.fail("A text query should not resolve an unavailable reranker again")
+            if model == "vision-error":
+                raise ValueError("vision check failed")
+            return False
+
+        monkeypatch.setattr(retrieval_service_module, "Vector", ScoredVector)
+        monkeypatch.setattr(retrieval_service_module.ModelManager, "get_model_instance", resolve_model)
+        monkeypatch.setattr(retrieval_service_module.ModelManager, "check_model_support_vision", supports_vision)
+        exceptions: list[str] = []
+
+        def search(
+            model: str, *, method: RetrievalMethod = RetrievalMethod.SEMANTIC_SEARCH, threshold: float | None = 0.7
+        ) -> list[tuple[str, float | None]]:
+            documents: list[Document] = []
+            thresholds.clear()
+            RetrievalService.embedding_search(
+                flask_app=app,
+                dataset_id=dataset.id,
+                query="How can I reset my password?",
+                top_k=2,
+                score_threshold=threshold,
+                reranking_model={"reranking_provider_name": "provider", "reranking_model_name": model},
+                all_documents=documents,
+                retrieval_method=method,
+                exceptions=exceptions,
+                document_ids_filter=["allowed"],
+                allowed_document_ids_filter=("allowed",),
+            )
+            return [(doc.metadata["doc_id"], doc.metadata.get("score")) for doc in documents]
+
+        assert search("") == [("returns", None)]
+        assert thresholds == [0.7]
+        assert search("text") == [("reset", 0.96)]
+        assert thresholds == [0.0]
+        assert search("text", threshold=0.96) == [("reset", 0.96)]
+        assert search("text", threshold=0.97) == []
+        both = [("returns", None), ("reset", None)]
+        assert search("text", method=RetrievalMethod.HYBRID_SEARCH) == both
+
+        def check_unavailable_reranker() -> None:
+            assert search("unavailable") == [("returns", None)]
+            assert search("unavailable", threshold=0.82) == []
+            for threshold in (0.0, None):
+                assert search("unavailable", threshold=threshold) == both
+                assert len(thresholds) == 1
+            assert exceptions == []
+
+        check_unavailable_reranker()
+        dataset.is_multimodal = True
+        sqlite_session.commit()
+        check_unavailable_reranker()
+        assert search("text") == [("returns", None)]
+        assert exceptions == []
+        assert search("vision-error") == []
+        assert exceptions == ["vision check failed"]
+        candidates.clear()
+        assert search("text") == []
+        assert len(thresholds) == 1
 
     @patch("core.rag.datasource.retrieval_service.Vector")
     @patch("core.rag.datasource.retrieval_service.RetrievalService._get_dataset")

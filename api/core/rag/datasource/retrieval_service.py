@@ -327,23 +327,37 @@ class RetrievalService:
         document_ids_filter: list[str] | None = None,
         allowed_document_ids_filter: Sequence[str] | None = None,
         query_type: QueryType = QueryType.TEXT_QUERY,
-    ):
+    ) -> None:
+        """Append candidates for a text query or an accessible image in this dataset.
+
+        Semantic text search filters on the final score, falling back to vector
+        similarity if reranking cannot run. Empty searches skip reranker resolution.
+        Record retrieval failures in ``exceptions`` without appending partial hits.
+        """
         with flask_app.app_context():
             try:
                 dataset = cls._get_dataset(dataset_id)
                 if not dataset:
                     raise ValueError("dataset not found")
 
-                documents = []
-                # Hybrid search merges keyword / full-text / vector hits and then reranks
-                # (weighted fusion or reranking model). Applying the user score threshold at
-                # vector retrieval time uses embedding similarity, which is not comparable to
-                # reranked or fused scores and incorrectly drops high-quality chunks (#35233).
-                embedding_score_threshold = (
-                    0.0 if retrieval_method == RetrievalMethod.HYBRID_SEARCH else score_threshold
-                )
                 if query_type == QueryType.IMAGE_QUERY and not dataset.is_multimodal:
                     return
+
+                if not (
+                    retrieval_method == RetrievalMethod.SEMANTIC_SEARCH
+                    and reranking_model
+                    and reranking_model.get("reranking_model_name")
+                    and reranking_model.get("reranking_provider_name")
+                ):
+                    reranking_model = None
+
+                # Embedding similarity and reranked or fused scores use different scales (#35233).
+                defer_threshold = (
+                    query_type == QueryType.TEXT_QUERY and reranking_model is not None and bool(score_threshold)
+                )
+                embedding_score_threshold = (
+                    0.0 if retrieval_method == RetrievalMethod.HYBRID_SEARCH or defer_threshold else score_threshold
+                )
 
                 query_file_key: str | None = None
                 with Session(db.engine) as session:
@@ -364,17 +378,21 @@ class RetrievalService:
                         query_file_key = query_file.key
 
                 vector = Vector(dataset=dataset, session=None, vector_type=vector_type)
-                if query_type == QueryType.TEXT_QUERY:
-                    documents.extend(
-                        vector.search_by_vector(
-                            query,
-                            search_type="similarity_score_threshold",
-                            top_k=top_k,
-                            score_threshold=embedding_score_threshold,
-                            filter={"group_id": [dataset.id]},
-                            document_ids_filter=document_ids_filter,
-                        )
+
+                def search_text(threshold: float | None) -> list[Document]:
+                    """Return the same bounded, scoped vector search at the given provider threshold."""
+                    return vector.search_by_vector(
+                        query,
+                        search_type="similarity_score_threshold",
+                        top_k=top_k,
+                        score_threshold=threshold,
+                        filter={"group_id": [dataset.id]},
+                        document_ids_filter=document_ids_filter,
                     )
+
+                documents: list[Document] = []
+                if query_type == QueryType.TEXT_QUERY:
+                    documents = search_text(embedding_score_threshold)
                 if query_type == QueryType.IMAGE_QUERY:
                     assert query_file_key is not None
                     documents.extend(
@@ -388,55 +406,39 @@ class RetrievalService:
                         )
                     )
 
-                if documents:
-                    if (
-                        reranking_model
-                        and reranking_model["reranking_model_name"]
-                        and reranking_model["reranking_provider_name"]
-                        and retrieval_method == RetrievalMethod.SEMANTIC_SEARCH
-                    ):
-                        data_post_processor = DataPostProcessor(
-                            str(dataset.tenant_id),
-                            str(RerankMode.RERANKING_MODEL),
-                            reranking_model,
-                            None,
-                            False,
-                            session_factory=sessionmaker(bind=db.engine),
-                            dataset_document_filters={dataset.id: allowed_document_ids_filter},
+                if documents and reranking_model:
+                    data_post_processor = DataPostProcessor(
+                        str(dataset.tenant_id),
+                        str(RerankMode.RERANKING_MODEL),
+                        reranking_model,
+                        None,
+                        False,
+                        session_factory=sessionmaker(bind=db.engine),
+                        dataset_document_filters={dataset.id: allowed_document_ids_filter},
+                    )
+                    has_runner = data_post_processor.rerank_runner is not None
+                    supports_query = True
+                    if dataset.is_multimodal and (has_runner or query_type == QueryType.IMAGE_QUERY):
+                        model_manager = ModelManager.for_tenant(tenant_id=dataset.tenant_id)
+                        supports_query = model_manager.check_model_support_vision(
+                            tenant_id=dataset.tenant_id,
+                            provider=reranking_model["reranking_provider_name"],
+                            model=reranking_model["reranking_model_name"],
+                            model_type=ModelType.RERANK,
                         )
-                        if dataset.is_multimodal:
-                            model_manager = ModelManager.for_tenant(tenant_id=dataset.tenant_id)
-                            is_support_vision = model_manager.check_model_support_vision(
-                                tenant_id=dataset.tenant_id,
-                                provider=reranking_model["reranking_provider_name"],
-                                model=reranking_model["reranking_model_name"],
-                                model_type=ModelType.RERANK,
-                            )
-                            if is_support_vision:
-                                all_documents.extend(
-                                    data_post_processor.invoke(
-                                        query=query,
-                                        documents=documents,
-                                        score_threshold=score_threshold,
-                                        top_n=len(documents),
-                                        query_type=query_type,
-                                    )
-                                )
-                            else:
-                                # not effective, return original documents
-                                all_documents.extend(documents)
-                        else:
-                            all_documents.extend(
-                                data_post_processor.invoke(
-                                    query=query,
-                                    documents=documents,
-                                    score_threshold=score_threshold,
-                                    top_n=len(documents),
-                                    query_type=query_type,
-                                )
-                            )
-                    else:
-                        all_documents.extend(documents)
+                    if has_runner and supports_query:
+                        documents = data_post_processor.invoke(
+                            query=query,
+                            documents=documents,
+                            score_threshold=score_threshold,
+                            top_n=len(documents),
+                            query_type=query_type,
+                        )
+                    elif defer_threshold:
+                        # Only the provider knows its cutoff rule and some omit scores from metadata.
+                        documents = search_text(score_threshold)
+
+                all_documents.extend(documents)
             except Exception as e:
                 security_audit.failure(logger, "rag.retrieval_failed", e, dataset_id=dataset_id)
                 exceptions.append(str(e))

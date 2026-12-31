@@ -66,6 +66,20 @@ Metadata changes SHALL be limited to documents in the selected library. Removing
 
 Classic hit tests and workflow retrieval SHALL respect applicable metadata filters and limit returned sources to eligible content. A query without eligible matches SHALL return an empty result.
 
+For a text query within a classic knowledge base, semantic search SHALL apply the dataset score threshold to its final relevance scores. These are the reranker's scores when reranking runs and vector similarities otherwise.
+
+#### Scenario: Filter semantic matches by reranked score
+
+- **GIVEN** the top two candidates for a text query have vector similarities of 0.82 and 0.61
+- **WHEN** the reranker scores them 0.11 and 0.96 respectively and the score threshold is 0.70
+- **THEN** only the second chunk is returned with a score of 0.96
+
+#### Scenario: Filter semantic matches without reranking
+
+- **GIVEN** the top two candidates for a text query have vector similarities of 0.82 and 0.61
+- **WHEN** the dataset uses a semantic search threshold of 0.70 and reranking is skipped
+- **THEN** only the first chunk is returned, even if the search provider does not expose similarity scores
+
 #### Scenario: Compare filtered hits with workflow sources
 
 - **GIVEN** two similar documents have different values of the same metadata field
