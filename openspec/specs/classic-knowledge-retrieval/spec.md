@@ -16,6 +16,13 @@ Editors SHALL be able to add, change and disable segments of a classic document.
 - **WHEN** the editor replaces the phrase and indexing completes
 - **THEN** the updated segment is retrievable with the replacement content and the old version is no longer returned
 
+#### Scenario: Edit attachments on an Economy segment
+
+- **GIVEN** an enabled segment in an Economy knowledge base has an attached image
+- **WHEN** an editor saves the segment with a replacement image or an empty attachment list
+- **THEN** the saved segment shows only the replacement image or no attachments, respectively, including when reopened
+- **AND** omitting the attachment list or passing a null value preserves the current attachments
+
 #### Scenario: Disable one segment
 
 - **GIVEN** two segments of an enabled document can answer the same query
