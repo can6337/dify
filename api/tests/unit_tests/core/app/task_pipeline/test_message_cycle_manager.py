@@ -527,10 +527,29 @@ class TestRetrieverResources:
             for source in manager._task_state.metadata.retriever_resources
         ]
 
-    def test_later_events_add_only_new_documents(self) -> None:
+    def test_repeated_segments_keep_the_first_citation_per_dataset_and_document(self) -> None:
         manager = self._manager()
-        first = RetrievalSourceMetadata(dataset_id="d1", document_id="doc1")
-        manager.handle_retriever_resources(QueueRetrieverResourcesEvent(retriever_resources=[first]))
+        first = RetrievalSourceMetadata(dataset_id="d1", document_id="doc1", segment_id="s1", score=0.8)
+        manager.handle_retriever_resources(
+            QueueRetrieverResourcesEvent(
+                retriever_resources=[
+                    first,
+                    first.model_copy(update={"score": 0.9}),
+                    first.model_copy(update={"document_id": "doc2"}),
+                    first.model_copy(update={"dataset_id": "d2"}),
+                ]
+            )
+        )
+
+        assert self._identities(manager) == [(1, "d1", "doc1"), (2, "d1", "doc2"), (3, "d2", "doc1")]
+        assert manager._task_state.metadata.retriever_resources[0].score == 0.8
+
+    def test_segmentless_sources_keep_all_passages_from_the_first_event(self) -> None:
+        manager = self._manager()
+        first = RetrievalSourceMetadata(dataset_id="d1", document_id="doc1", data_source_type="external", content="a")
+        manager.handle_retriever_resources(
+            QueueRetrieverResourcesEvent(retriever_resources=[first, first.model_copy(update={"content": "b"})])
+        )
 
         manager.handle_retriever_resources(
             QueueRetrieverResourcesEvent(
@@ -542,7 +561,7 @@ class TestRetrieverResources:
             )
         )
 
-        assert self._identities(manager) == [(1, "d1", "doc1"), (2, "d1", "doc2"), (3, "d2", "doc1")]
+        assert self._identities(manager) == [(1, "d1", "doc1"), (2, "d1", "doc1"), (3, "d1", "doc2"), (4, "d2", "doc1")]
 
     def test_sources_without_a_document_identity_are_never_duplicates(self) -> None:
         manager = self._manager()
@@ -594,6 +613,7 @@ class TestRetrieverResources:
             RetrievalSourceMetadata(
                 dataset_id="space",
                 document_id="doc",
+                segment_id=f"node-{char}",
                 data_source_type="knowledge_fs",
                 knowledge_fs_citation=KnowledgeFsCitation(
                     id="kfs_" + char * 32,
@@ -610,10 +630,15 @@ class TestRetrieverResources:
         manager.handle_retriever_resources(event)
         manager.handle_retriever_resources(event)
 
+        classic = RetrievalSourceMetadata(dataset_id="space", document_id="doc", segment_id="node-a")
+        manager.handle_retriever_resources(QueueRetrieverResourcesEvent(retriever_resources=[classic, classic]))
+
         restored = TaskStateMetadata.model_validate_json(manager._task_state.metadata.model_dump_json())
         receipts = [source.knowledge_fs_citation for source in restored.retriever_resources]
         assert [receipt.id for receipt in receipts if receipt is not None] == ["kfs_" + "a" * 32, "kfs_" + "b" * 32]
-        assert [source.position for source in restored.retriever_resources] == [1, 2]
+        assert [source.position for source in restored.retriever_resources] == [1, 2, 3]
+        assert restored.retriever_resources[-1].knowledge_fs_citation is None
+        assert restored.retriever_resources[-1].segment_id == "node-a"
 
 
 class TestMessageFileResponse:

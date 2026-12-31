@@ -205,39 +205,41 @@ class MessageCycleManager:
 
         return None
 
-    def handle_retriever_resources(self, event: QueueRetrieverResourcesEvent):
-        """
-        Handle retriever resources.
-        :param event: event
-        :return:
+    def handle_retriever_resources(self, event: QueueRetrieverResourcesEvent) -> None:
+        """Merge visible citations into message metadata in first-seen order.
+
+        Missing feature settings raise ValueError before mutation. Hidden sources
+        leave metadata unchanged. Each receipt or identified segment keeps its
+        first occurrence, with consecutive positions across retrieval events.
         """
         if not self._application_generate_entity.app_config.additional_features:
             raise ValueError("Additional features not found")
         if self._application_generate_entity.app_config.additional_features.show_retrieve_source:
             merged_resources = [r for r in self._task_state.metadata.retriever_resources or [] if r]
-            existing_ids = {(r.dataset_id, r.document_id) for r in merged_resources if r.dataset_id and r.document_id}
+            # A single external result can contain several passages without segment IDs.
+            previous_documents = {
+                (r.dataset_id, r.document_id) for r in merged_resources if r.dataset_id and r.document_id
+            }
+            seen_segments = {
+                (r.dataset_id, r.document_id, r.segment_id)
+                for r in merged_resources
+                if r.dataset_id and r.document_id and r.segment_id and not r.knowledge_fs_citation
+            }
             receipt_ids = {r.knowledge_fs_citation.id for r in merged_resources if r.knowledge_fs_citation}
 
-            # Add new unique resources from the event
-            for resource in event.retriever_resources or []:
-                if not resource:
-                    continue
-
-                is_duplicate = (
-                    resource.knowledge_fs_citation.id in receipt_ids
-                    if resource.knowledge_fs_citation
-                    else (
-                        resource.knowledge_fs_citation is None
-                        and resource.dataset_id
-                        and resource.document_id
-                        and (resource.dataset_id, resource.document_id) in existing_ids
-                    )
-                )
+            for resource in filter(None, event.retriever_resources or []):
+                if receipt := resource.knowledge_fs_citation:
+                    is_duplicate = receipt.id in receipt_ids
+                    receipt_ids.add(receipt.id)
+                elif resource.dataset_id and resource.document_id and resource.segment_id:
+                    segment = (resource.dataset_id, resource.document_id, resource.segment_id)
+                    is_duplicate = segment in seen_segments
+                    seen_segments.add(segment)
+                else:
+                    is_duplicate = (resource.dataset_id, resource.document_id) in previous_documents
 
                 if not is_duplicate:
                     merged_resources.append(resource)
-                    if resource.knowledge_fs_citation:
-                        receipt_ids.add(resource.knowledge_fs_citation.id)
 
             for i, resource in enumerate(merged_resources, 1):
                 resource.position = i

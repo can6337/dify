@@ -83,6 +83,7 @@ from models.workflow import WorkflowType as ModelWorkflowType
 from repositories.file.upload_file_repository import UploadFileRepository
 from repositories.sqlalchemy_api_workflow_run_repository import DifyAPISQLAlchemyWorkflowRunRepository
 from services.errors.file import UploadFileReferenceNotFoundError
+from services.knowledge.entities.citation import RetrievalSourceMetadata
 from tests.helpers.unit.model_factories import make_upload_file
 from tests.workflow_test_utils import build_test_variable_pool
 
@@ -982,6 +983,30 @@ class TestAdvancedChatGenerateTaskPipeline:
         assert pipeline._task_state.last_token_time is not None
         assert pipeline._task_state.answer == "hi"
         assert published == [queue_message]
+
+    # spec: workflow-execution/chatflow-cites-distinct-segments-across-llm-contexts
+    def test_stream_and_saved_message_include_distinct_segments_across_contexts(self, sqlite_session: Session) -> None:
+        message = _persist_message(sqlite_session)
+        pipeline = _make_pipeline()
+        pipeline._application_generate_entity.app_config.additional_features = AppAdditionalFeatures(
+            show_retrieve_source=True
+        )
+        pipeline._graph_runtime_state = RuntimeState(
+            workflow_id="workflow-id", variable_pool=VariablePool(), start_at=0.0
+        )
+
+        for segments in (("a", "b"), ("b", "c")):
+            sources = [
+                RetrievalSourceMetadata(dataset_id="dataset", document_id="doc", segment_id=segment)
+                for segment in segments
+            ]
+            assert list(pipeline._dispatch_event(QueueRetrieverResourcesEvent(retriever_resources=sources))) == []
+
+        (response,) = pipeline._dispatch_event(QueueAdvancedChatMessageEndEvent())
+        assert isinstance(response, MessageEndStreamResponse)
+        sqlite_session.refresh(message)
+        assert response.metadata["retriever_resources"] == message.retriever_resources
+        assert [(r["position"], r["segment_id"]) for r in message.retriever_resources] == [(1, "a"), (2, "b"), (3, "c")]
 
     def test_handle_retriever_and_annotation_events(self, monkeypatch: pytest.MonkeyPatch, unbound_session: Session):
         pipeline = _make_pipeline()
