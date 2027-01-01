@@ -6,6 +6,15 @@ Define how Studio transfers an app definition, carries called workflows to a des
 
 ## Requirements
 
+### Requirement: Reject malformed app DSL headers
+
+An app import SHALL reject a malformed version or a missing or non-text app mode before staging the app or asking for confirmation. An omitted version or an empty version string SHALL retain legacy compatibility.
+
+#### Scenario: Reject a malformed definition before staging
+
+- **WHEN** a member submits a definition with an invalid version, a non-mapping app section or a missing or non-text app mode
+- **THEN** the import fails without creating an app or a pending confirmation, even if the definition lists dependencies or declares a newer version
+
 ### Requirement: Confirm a version-sensitive DSL import in its original context
 
 Studio SHALL request confirmation for a DSL newer than the supported version or from an earlier major version. Only the account that started the import in the same workspace MAY confirm it. Confirmation SHALL recheck the applicable creation quota or overwrite authorization before applying the definition.

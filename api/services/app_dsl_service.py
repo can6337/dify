@@ -298,6 +298,7 @@ class AppDslService:
     ) -> Import:
         """Import an App DSL after validating applicable entitlements and staging archive resources.
 
+        A malformed version, app section or mode returns FAILED before staging resources or confirmation.
         With ``draft_hash``, an overwrite saves only while the draft's ``draft_token`` still equals it and
         raises DraftChangedError otherwise; a pending import keeps it for the confirm.
         With ``list_mode``, an app the list filtered by it does not show raises AppImportListModeMismatchError
@@ -378,7 +379,7 @@ class AppDslService:
             original_top_level_keys = [key for key in data if isinstance(key, str)]
 
             declared_version = data.get("version")
-            if not declared_version:
+            if declared_version is None or declared_version == "":
                 data["version"] = UNVERSIONED_DSL_VERSION
             if not data.get("kind") or data.get("kind") != "app":
                 data["kind"] = "app"
@@ -388,18 +389,23 @@ class AppDslService:
             if not isinstance(imported_version, str):
                 raise ValueError(f"Invalid version type, expected str, got {type(imported_version)}")
             status, version_warnings = check_declared_version(declared_version, CURRENT_DSL_VERSION)
+            if status == ImportStatus.FAILED:
+                return Import(id=import_id, status=status, error=f"Invalid version: {imported_version!r}")
             self._warnings.extend(version_warnings)
 
             # Extract app data
             app_data = data.get("app")
-            if not app_data:
+            if not isinstance(app_data, Mapping) or not app_data:
                 return Import(
                     id=import_id,
                     status=ImportStatus.FAILED,
                     error=missing_app_section_error(original_top_level_keys),
                 )
 
-            ensure_import_listed(list_mode, dsl_app_mode(data))
+            app_mode = dsl_app_mode(data)
+            if app_mode is None:
+                return Import(id=import_id, status=ImportStatus.FAILED, error="The app.mode field must be a string")
+            ensure_import_listed(list_mode, app_mode)
 
             if not app_id:
                 self._check_app_quota(account)

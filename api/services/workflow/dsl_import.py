@@ -92,9 +92,9 @@ def _graph(workflow: Mapping[str, Any]) -> Mapping[str, Any]:
 
 
 def _graph_mode(data: Mapping[str, Any], target: DslImportTarget | None) -> AppMode:
-    """The mode the graph must fit: the overwritten app's, else the DSL's own."""
+    """Return the target or declared graph mode. Raise DslNotCheckableError for unsupported values."""
     mode = target.mode if target is not None else _section(data, "app").get("mode")
-    if mode not in GRAPH_MODES:
+    if not isinstance(mode, str) or mode not in GRAPH_MODES:
         raise DslNotCheckableError("Only workflow or advanced-chat DSLs can be checked")
     return AppMode(mode)
 

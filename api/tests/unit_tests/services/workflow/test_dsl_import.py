@@ -218,3 +218,13 @@ def test_prepare_preserves_github_blob_path_components(
     assert requested == [download_url]
     assert prepared["app"]["mode"] == "workflow"
     assert [node["id"] for node in prepared["workflow"]["graph"]["nodes"]] == ["start", "end"]
+
+
+@pytest.mark.parametrize("source", ["app: {mode: [workflow]}", "app: {mode: {name: workflow}}"])
+def test_non_text_mode_is_not_checkable_and_passes_through_to_import(source: str) -> None:
+    store = _Store()
+    with pytest.raises(DslNotCheckableError, match="Only workflow or advanced-chat"):
+        DslImportService(store=store).check(_CONTEXT, source, None)
+
+    assert _prepare(store, source=source, app_id=None) == source
+    assert store.events == []

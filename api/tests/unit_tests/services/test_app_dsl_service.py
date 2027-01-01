@@ -2015,3 +2015,37 @@ def test_import_app_keeps_the_version_warning_beside_package_agent_warnings(
 
     assert result.status == ImportStatus.COMPLETED_WITH_WARNINGS, result.error
     assert [warning.code for warning in result.warnings] == [OLDER_DSL_VERSION_WARNING_CODE, "agent_tool_missing"]
+
+
+@pytest.mark.parametrize(
+    ("version", "app_section", "error"),
+    [
+        ("99.0.0", ["workflow"], "app"),
+        ("99.0.0", {"name": "Test"}, "mode"),
+        ("99.0.0", {"mode": ["workflow"]}, "mode"),
+        ("broken", {"mode": "workflow"}, "version"),
+        (False, {"mode": "workflow"}, "version"),
+    ],
+)
+# spec: app-portability/reject-a-malformed-definition-before-staging
+def test_import_rejects_malformed_header_before_staging(
+    monkeypatch: pytest.MonkeyPatch, unbound_session: Session, version: object, app_section: object, error: str
+) -> None:
+    def unexpected_pending(*_args: object) -> None:
+        pytest.fail("Malformed app definitions cannot await confirmation")
+
+    monkeypatch.setattr("services.app_dsl_service.redis_client.setex", unexpected_pending)
+    document = {
+        "app": app_section,
+        "version": version,
+        "dependencies": [{"type": "marketplace", "value": {"marketplace_plugin_unique_identifier": "test"}}],
+    }
+
+    result = AppDslService(unbound_session).import_app(
+        account=_account(), import_mode="yaml-content", yaml_content=yaml.safe_dump(document)
+    )
+
+    assert result.status == ImportStatus.FAILED
+    assert error in result.error
+    assert result.app_id is None
+    assert not unbound_session.in_transaction()
