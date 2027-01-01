@@ -245,8 +245,9 @@ class TokenBufferMemory:
     ) -> PreparedHistory:
         """Read ordered history and attachment configuration without provider or file I/O.
 
-        ``None`` for message_limit uses the existing 500-message ceiling. A missing
-        app keeps text-only legacy history available; Agent and workflow attachments still
+        A positive message_limit bounds prior turns after skipping the pending
+        leaf. Read at most 500 rows even for an absent or nonpositive limit.
+        A missing app keeps text-only legacy history available. Workflow and Agent attachments still
         require the app. An omitted workflow repository uses the configured factory.
         """
         # fetch limited messages, and return reversed
@@ -271,7 +272,9 @@ class TokenBufferMemory:
 
         message_limit = min(message_limit, 500) if message_limit and message_limit > 0 else 500
 
-        msg_limit_stmt = stmt.limit(message_limit)
+        # The current query is persisted before generation. Reserve a row for it
+        # so a one-turn window can still include the previous exchange.
+        msg_limit_stmt = stmt.limit(min(message_limit + 1, 500))
 
         messages = session.scalars(msg_limit_stmt).all()
 
@@ -283,7 +286,7 @@ class TokenBufferMemory:
         if thread_messages and not thread_messages[0].answer and thread_messages[0].answer_tokens == 0:
             thread_messages.pop(0)
 
-        messages = list(reversed(thread_messages))
+        messages = list(reversed(thread_messages[:message_limit]))
 
         # Batch-load message files for the whole thread to avoid an N+1 query pattern.
         # Previously each message issued two MessageFile queries (user + assistant),

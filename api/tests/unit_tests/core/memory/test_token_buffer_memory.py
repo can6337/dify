@@ -366,7 +366,7 @@ class TestGetHistoryPromptMessages:
 
     @pytest.mark.parametrize(
         ("message_limit", "expected_limit"),
-        [(None, 500), (9999, 500), (10, 10), (0, 500)],
+        [(None, 500), (9999, 500), (10, 11), (0, 500)],
     )
     @pytest.mark.usefixtures("bind_wrapper_session")
     def test_message_limit_is_applied_to_executable_query(
@@ -827,6 +827,32 @@ class TestPreparedHistory:
                 message_limit=3,
                 workflow_run_repo=repository,
             )
+
+    # spec: workflow-execution/chatflow-preserves-multi-turn-history-and-tracks-branch-dialogue-count
+    def test_chatflow_window_excludes_current_turn_before_counting_history(self, database: Database) -> None:
+        conversation = _persist_conversation(database, AppMode.ADVANCED_CHAT)
+        first = _persist_message(database, conversation.id, query="q1", answer="a1")
+        current = _persist_message(
+            database,
+            conversation.id,
+            query="q2",
+            answer="",
+            answer_tokens=0,
+            created_at=first.created_at + timedelta(seconds=1),
+            parent_message_id=first.id,
+        )
+        app = database.session.get(App, conversation.app_id)
+
+        def latest_turn() -> list[str]:
+            history = TokenBufferMemory.load_history(
+                conversation=conversation, app_record=app, session=database.session, message_limit=1
+            )
+            return [prompt.text for prompt in history.prompts]
+
+        assert latest_turn() == ["q1", "a1"]
+        current.answer = "a2"
+        database.session.commit()
+        assert latest_turn() == ["q2", "a2"]
 
     def test_history_preserves_branch_order_and_skips_unfinished_leaf(self, database: Database) -> None:
         conversation = _persist_conversation(database)
